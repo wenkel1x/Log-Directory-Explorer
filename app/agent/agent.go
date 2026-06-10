@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"math/rand"
@@ -20,23 +21,62 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// ===== debug config =====
+var (
+    DEBUG            bool
+    DEBUG_SHOW_FILES bool
+    DEBUG_FILE_LIMIT = 20
+)
+
+// ===== runtime stats =====
+var (
+    watchCount int64
+    lastParsed int64
+    lastDropped int64
+)
+
+func debugLog(format string, a ...interface{}) {
+	if DEBUG {
+		fmt.Printf(format+"\n", a...)
+	}
+}
+
+func debugWatch(path string) {
+	if !DEBUG {
+		return
+	}
+	n := atomic.AddInt64(&watchCount, 1)
+	if n%50 == 0 {
+		fmt.Printf("[WATCH] %s\n", path)
+	}
+}
+
+// ===== 命令行参数定义 =====
+var (
+	argDir        = flag.String("dir", "/store", "monitor directory(default: /store)")
+	argName       = flag.String("name", getHostname(), "server name (default: hostname)")
+	argProjectKey = flag.String("project_key", "log_system", "Target project database: log_system (BFT) or ict_log_system (ICT)")
+    argDebug      = flag.Bool("debug", false, "enable debug log (default: false)")
+)
+
+func getHostname() string {
+	hostname, err := os.Hostname()
+	if err != nil {
+		return "my_log_agent"
+	}
+	return hostname
+}
+
 // ================= 基础静态配置 =================
 
 const (
-	MonitorPath   = "/store"
 	TargetCUrl    = "http://10.94.99.153/svc/upload_batch"
-	ProjectKey    = "log_system"
-	ServerName    = "my_log_agent"
-
-	MaxBatchSize  = 300
+	MaxBatchSize  = 1000
 	FlushInterval = 2 * time.Second
 	MaxQueueSize  = 10000
 	WorkerNum     = 2
 )
 
-// ===== 熔断控制 =====
-
-var networkHealthy int32 = 1
 const FailureThreshold = 5
 
 // ===== 数据结构 =====
@@ -88,8 +128,9 @@ var client = &http.Client{
 	},
 }
 
-var rePNStandard = regexp.MustCompile(`^[123][A-Z0-9]{10}$`)
+//var rePNStandard = regexp.MustCompile(`^[123][A-Z0-9]{10}$`)
 var reStemSplit = regexp.MustCompile(`[_.-]`)
+
 // 用于降级解析首行时间的全局正则（适配 2026-06-01 19:35:00 或 2026/06/01 19:35:00）
 var reLogTimeExtract = regexp.MustCompile(`\d{4}[-/]\d{2}[-/]\d{2}\s+\d{2}:\d{2}:\d{2}`)
 
@@ -102,10 +143,32 @@ var (
 	blockListMap      = make(map[string]bool)
 )
 
-// ===== 启动初始化 =====
+// ===== 启动初始化（移至 main 解析参数后显式调用） =====
+func isPN(s string) bool {
+    if len(s) != 11 {
+        return false
+    }
 
-func init() {
-	rootName = filepath.Base(strings.TrimRight(MonitorPath, "/\\"))
+    // 第1位必须是 1/2/3
+    if s[0] < '1' || s[0] > '3' {
+        return false
+    }
+
+    // 后10位必须是大写字母或数字
+    for i := 1; i < 11; i++ {
+        c := s[i]
+        if !(c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
+            return false
+        }
+    }
+
+    return true
+}
+
+func initialize() {
+    DEBUG = *argDebug
+	DEBUG_SHOW_FILES = *argDebug
+	rootName = filepath.Base(strings.TrimRight(*argDir, "/\\"))
 	loadConfig()
 	go startWorkers()
 	go printStats()
@@ -141,12 +204,18 @@ func loadConfig() {
 	for _, b := range globalConfig.BlockList {
 		blockListMap[strings.ToLower(b)] = true
 	}
-	fmt.Println("[INIT] config.json 动态配置完美重载成功！")
+	fmt.Println("[INIT] config.json loading Success!")
 }
 
 // ===== FANOTIFY 主流程 =====
 
 func main() {
+	// 解析命令行参数
+	flag.Parse()
+
+	// 依赖参数的初始化逻辑
+	initialize()
+
 	fd, err := unix.FanotifyInit(unix.FAN_CLASS_NOTIF, unix.O_RDONLY)
 	if err != nil {
 		fmt.Println("fanotify error:", err)
@@ -155,7 +224,7 @@ func main() {
 	defer unix.Close(fd)
 
 	mask := uint64(unix.FAN_CLOSE_WRITE)
-	err = unix.FanotifyMark(fd, unix.FAN_MARK_ADD|unix.FAN_MARK_MOUNT, mask, -1, MonitorPath)
+	err = unix.FanotifyMark(fd, unix.FAN_MARK_ADD|unix.FAN_MARK_MOUNT, mask, -1, *argDir)
 	if err != nil {
 		fmt.Println("mark error:", err)
 		return
@@ -175,12 +244,11 @@ func main() {
 		}
 
 		pos := 0
-		for pos+unix.FanotifyEventMetadataLen <= n {
+		for pos+int(unsafe.Sizeof(unix.FanotifyEventMetadata{})) <= n {
 			meta := (*unix.FanotifyEventMetadata)(unsafe.Pointer(&buf[pos]))
 			evtFd := meta.Fd
 
-			// 安全护栏：内核黏包残缺防御
-			if int(meta.EventLen) < unix.FanotifyEventMetadataLen || pos+int(meta.EventLen) > n {
+			if int(meta.Event_len) < int(unsafe.Sizeof(unix.FanotifyEventMetadata{})) || pos+int(meta.Event_len) > n {
 				if evtFd >= 0 && evtFd != unix.FAN_NOFD {
 					_ = unix.Close(int(evtFd))
 				}
@@ -192,7 +260,7 @@ func main() {
 				handleEvent(evtFd)
 			}
 
-			pos += int(meta.EventLen)
+			pos += int(meta.Event_len)
 		}
 	}
 }
@@ -209,6 +277,7 @@ func handleEvent(fileFd int32) {
 		return
 	}
 
+	debugWatch(path)
 	select {
 	case pathChannel <- path:
 	default:
@@ -247,21 +316,6 @@ func runWorker(id int) {
 
 	for {
 		// 动态熔断检查
-		if atomic.LoadInt32(&networkHealthy) == 0 {
-			if len(batch) > 0 {
-				atomic.AddInt64(&totalDropped, int64(len(batch)))
-				batch = batch[:0]
-			}
-
-			sleep := 5*time.Minute + time.Duration(rand.Intn(60))*time.Second
-			fmt.Println("worker", id, "sleeping", sleep)
-			time.Sleep(sleep)
-
-			atomic.StoreInt32(&networkHealthy, 1)
-			failCount = 0
-			continue
-		}
-
 		select {
 		case path := <-pathChannel:
 			item := parsePath(path)
@@ -274,9 +328,11 @@ func runWorker(id int) {
 			if len(batch) >= MaxBatchSize {
 				if !sendWithRetry(batch) {
 					failCount++
-					if failCount >= FailureThreshold {
-						atomic.StoreInt32(&networkHealthy, 0)
-					}
+                    if failCount >= FailureThreshold {
+                        sleep := time.Duration(30+rand.Intn(30)) * time.Second
+                        time.Sleep(sleep)
+                        failCount = 0
+                    }
 				} else {
 					failCount = 0
 				}
@@ -287,9 +343,11 @@ func runWorker(id int) {
 			if len(batch) > 0 {
 				if !sendWithRetry(batch) {
 					failCount++
-					if failCount >= FailureThreshold {
-						atomic.StoreInt32(&networkHealthy, 0)
-					}
+                    if failCount >= FailureThreshold {
+                        sleep := time.Duration(30+rand.Intn(30)) * time.Second
+                        time.Sleep(sleep)
+                        failCount = 0
+                    }
 				} else {
 					failCount = 0
 				}
@@ -334,7 +392,7 @@ func parsePath(path string) *LogItem {
 	var logTime string
 	var stat unix.Stat_t
 	if err := unix.Stat(path, &stat); err == nil {
-		mtimeSec := stat.Mtime.Sec
+		mtimeSec := stat.Mtim.Sec
 		mtimeDt := time.Unix(mtimeSec, 0)
 		currentYear := time.Now().Year()
 
@@ -348,7 +406,7 @@ func parsePath(path string) *LogItem {
 	}
 
 	// 4. 计算相对路径层级切片
-	cleanSubPath := strings.TrimPrefix(standardPath, filepath.ToSlash(MonitorPath))
+	cleanSubPath := strings.TrimPrefix(standardPath, filepath.ToSlash(*argDir))
 	cleanSubPath = strings.Trim(cleanSubPath, "/")
 	if cleanSubPath == "" {
 		return nil
@@ -363,7 +421,7 @@ func parsePath(path string) *LogItem {
 	// 5. Depth == 0 初步拦截
 	if len(relPartsUpper) > 0 {
 		firstDir := relPartsUpper[0]
-		isPn := firstLevelAllowed["PN"] && rePNStandard.MatchString(firstDir)
+		isPn := firstLevelAllowed["PN"] && isPN(firstDir)
 		isKeyword := firstLevelAllowed[firstDir] && firstDir != "PN"
 		if !(isPn || isKeyword) {
 			return nil
@@ -385,7 +443,7 @@ LoopPatterns:
 			match := true
 			for idx, target := range pattern.Parts {
 				if target == "PN" {
-					if !rePNStandard.MatchString(subParts[idx]) {
+					if !isPN(subParts[idx]) {
 						match = false
 						break
 					}
@@ -412,34 +470,33 @@ LoopPatterns:
 	for i := 0; i < len(relPartsUpper)-1; i++ {
 		dirUpper := relPartsUpper[i]
 		if i == 0 {
-			if firstLevelAllowed["PN"] && rePNStandard.MatchString(dirUpper) {
+			if firstLevelAllowed["PN"] && isPN(dirUpper) {
 				pn = dirUpper
 			}
 		} else {
 			parentDir := relPartsUpper[i-1]
 			if pnParentsMap[parentDir] {
 				pn = dirUpper
-			} else if rePNStandard.MatchString(dirUpper) {
+			} else if isPN(dirUpper) {
 				pn = dirUpper
 			}
 		}
 	}
 
 	// 8. Stage
-	stage := "BFT"
-	pathStrUpper := strings.ToUpper(standardPath)
-	pathPartsSet := make(map[string]bool)
-	normalizedStr := strings.ReplaceAll(pathStrUpper, "\\", "/")
-	normalizedStr = strings.ReplaceAll(normalizedStr, "_", "/")
-	for _, p := range strings.Split(normalizedStr, "/") {
-		pathPartsSet[p] = true
-	}
-	for _, s := range globalConfig.ValidStages {
-		if pathPartsSet[s] {
-			stage = s
-			break
-		}
-	}
+    pathStrUpper := strings.ToUpper(standardPath)
+    stage := "BFT"
+    normalizedStr := strings.ReplaceAll(pathStrUpper, "\\", "/")
+    normalizedStr = strings.ReplaceAll(normalizedStr, "_", "/")
+
+    for _, s := range globalConfig.ValidStages {
+        if strings.Contains(normalizedStr, "/"+s+"/") ||
+            strings.HasPrefix(normalizedStr, s+"/") ||
+            strings.HasSuffix(normalizedStr, "/"+s) {
+            stage = s
+            break
+        }
+    }
 
 	// 9. Status
 	status := "PASS"
@@ -453,7 +510,7 @@ LoopPatterns:
 	atomic.AddInt64(&totalParsed, 1)
 
 	return &LogItem{
-		ServerName:   ServerName,
+		ServerName:   *argName,
 		FileName:     fileName,
 		PN:           pn,
 		SN:           sn,
@@ -499,12 +556,27 @@ func getFastTime(path string) string {
 
 func sendWithRetry(items []LogItem) bool {
 	data, _ := json.Marshal(UploadPayload{
-		ProjectKey: ProjectKey,
+		ProjectKey: *argProjectKey,
 		Items:      items,
 	})
 
 	for i := 1; i <= 3; i++ {
 		if executePost(data) {
+			debugLog("[UPLOAD] batch=%d", len(items))
+
+			if DEBUG_SHOW_FILES {
+				limit := len(items)
+				if limit > DEBUG_FILE_LIMIT {
+					limit = DEBUG_FILE_LIMIT
+				}
+				for i := 0; i < limit; i++ {
+					debugLog("  - %s", items[i].FileName)
+				}
+				if len(items) > DEBUG_FILE_LIMIT {
+					debugLog("  ... (%d more)", len(items)-DEBUG_FILE_LIMIT)
+				}
+			}
+
 			return true
 		}
 		time.Sleep(time.Duration(i*2) * time.Second)
@@ -526,13 +598,18 @@ func executePost(data []byte) bool {
 }
 
 // ===== 统计 =====
-
 func printStats() {
-	for {
-		time.Sleep(30 * time.Second)
-		fmt.Printf("[STAT] queue=%d parsed=%d dropped=%d\n",
-			len(pathChannel),
-			atomic.LoadInt64(&totalParsed),
-			atomic.LoadInt64(&totalDropped))
-	}
+    for {
+        time.Sleep(30 * time.Second)
+
+        p := atomic.LoadInt64(&totalParsed)
+        d := atomic.LoadInt64(&totalDropped)
+
+        if p != lastParsed || d != lastDropped {
+            fmt.Printf("[STAT] queue=%d parsed=%d dropped=%d\n",
+                len(pathChannel), p, d)
+            lastParsed = p
+            lastDropped = d
+        }
+    }
 }

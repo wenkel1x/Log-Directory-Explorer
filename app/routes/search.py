@@ -55,11 +55,15 @@ def get_servers():
 
 @search_bp.route('/api/logs_server_side', methods=['POST'])
 def logs_server_side():
+    from datetime import datetime
+    from sqlalchemy import text
+
     project_key = request.form.get('project_key')
     draw = request.form.get('draw', type=int)
     start = request.form.get('start', type=int, default=0)
     length = request.form.get('length', type=int, default=50)
-    # 1. 接收基础过滤参数
+
+    # 基础过滤参数
     s_pn = request.form.get('s_pn')
     s_sn_raw = request.form.get('s_sn')
     s_machine = request.form.get('s_machine')
@@ -67,29 +71,51 @@ def logs_server_side():
     s_stage = request.form.get('s_stage')
     s_year = request.form.get('s_year')
 
+    # 处理 SN 列表
     sn_list = []
     if s_sn_raw:
         sn_list = [sn.strip() for sn in s_sn_raw.split(',') if sn.strip()]
+
+    # 限制 SN 数量
+    MAX_SN = 200
+    sn_list = sn_list[:MAX_SN]
+
     filters = {
         "pn": s_pn if s_pn else None,
         "machine": s_machine if s_machine else None,
         "status": s_status if s_status else None,
         "stage": s_stage if s_stage else None
     }
-    is_blank_search = not any(filters.values()) and not sn_list
+
+    is_blank_search = not (
+        filters["pn"] or filters["machine"] or
+        filters["status"] or filters["stage"] or sn_list
+    )
+
+    is_batch_mode = len(sn_list) > 1
     missing_sns = []
+    found_sns = []
+
     try:
         engine = get_tenant_engine(project_key)
+
         with engine.connect() as conn:
+
+            # 获取年份表
             result = conn.execute(text("SHOW TABLES LIKE 'log_index_2%'")).fetchall()
             db_years = []
+
             for row in result:
                 table_name = row[0]
-                if table_name == 'log_index_template': continue
+                if table_name == 'log_index_template':
+                    continue
                 parts = table_name.split('_')
                 if len(parts) >= 3 and parts[-1].isdigit():
                     db_years.append(int(parts[-1]))
+
             db_years = sorted(db_years, reverse=True)
+
+            # 确定查询年份
             if s_year and s_year.isdigit():
                 target_years = [int(s_year)]
             else:
@@ -97,85 +123,135 @@ def logs_server_side():
                     target_years = [db_years[0]] if db_years else [datetime.now().year]
                 else:
                     target_years = db_years
+
             subqueries = []
-            sql_params = {**{k: v for k, v in filters.items() if v is not None}, "start": start, "length": length}
-            is_batch_mode = len(sn_list) > 1
-            if len(sn_list) == 1:
-                sql_params["sn_single"] = f"{sn_list[0]}%"
-            elif is_batch_mode:
-                for idx, sn_val in enumerate(sn_list):
-                    sql_params[f"sn_b_{idx}"] = sn_val
-            # 4. 构建 UNION ALL 子查询链
+            sql_params = {"start": start, "length": length}
+
+            # 构建查询
             for y in target_years:
+                if y not in db_years:
+                    continue
+
                 table_name = f"log_index_{y}"
-                if y not in db_years: continue
                 where = ["1=1"]
-                if filters["pn"]:      where.append("pn = :pn")
-                if filters["machine"]: where.append("server_name = :machine")
-                if filters["status"]:  where.append("status = :status")
-                if filters["stage"]:   where.append("stage = :stage")
-                # 针对 SN 的形态追加不同的 WHERE 条件
+
+                if filters["pn"]:
+                    where.append("pn = :pn")
+                    sql_params["pn"] = filters["pn"]
+
+                if filters["machine"]:
+                    where.append("server_name = :machine")
+                    sql_params["machine"] = filters["machine"]
+
+                if filters["status"]:
+                    where.append("status = :status")
+                    sql_params["status"] = filters["status"]
+
+                if filters["stage"]:
+                    where.append("stage = :stage")
+                    sql_params["stage"] = filters["stage"]
                 if len(sn_list) == 1:
                     where.append("sn LIKE :sn_single")
+                    sql_params["sn_single"] = f"{sn_list[0]}%"
+
                 elif is_batch_mode:
-                    # 拼接类似 sn IN (:sn_b_0, :sn_b_1) 的结构
-                    placeholders = ", ".join([f":sn_b_{i}" for i in range(len(sn_list))])
-                    where.append(f"sn IN ({placeholders})")
-                if is_blank_search:
-                    sql_line = f"SELECT log_time, server_name, sn, pn, status, stage, relative_path FROM `{table_name}` WHERE {' AND '.join(where)} ORDER BY log_time DESC LIMIT 5000"
-                else:
-                    sql_line = f"SELECT log_time, server_name, sn, pn, status, stage, relative_path FROM `{table_name}` WHERE {' AND '.join(where)}"
+                    like_clauses = []
+                    for i, sn in enumerate(sn_list):
+                        key = f"sn_b_{i}"
+                        like_clauses.append(f"sn LIKE :{key}")
+                        sql_params[key] = f"{sn}%"
+                    where.append("(" + " OR ".join(like_clauses) + ")")
+
+                # 每表限制
+                sql_line = f"""
+                (
+                    SELECT log_time, server_name, sn, pn, status, stage, relative_path
+                    FROM `{table_name}`
+                    WHERE {' AND '.join(where)}
+                    ORDER BY log_time DESC
+                    LIMIT 5000
+                )
+                """
                 subqueries.append(sql_line)
 
             if not subqueries:
-                return jsonify({"draw": draw, "recordsTotal": 0, "recordsFiltered": 0, "data": []})
+                return jsonify({
+                    "draw": draw,
+                    "recordsTotal": 0,
+                    "recordsFiltered": 0,
+                    "data": [],
+                    "message": "No data found",
+                    "found_sns": [],
+                    "missing_sns": [],
+                    "success": True
+                })
 
+            # UNION 查询
             union_sql = " UNION ALL ".join(subqueries)
-            # 5. 计算过滤后的数据总量
-            if is_blank_search:
-                records_filtered = 5000
-            else:
-                count_sql = text(f"SELECT COUNT(*) FROM ({union_sql}) as total")
-                records_filtered = conn.execute(count_sql, sql_params).scalar()
 
-            # 6. 执行分页查询获取表格行数据
-            final_sql = text(f"SELECT * FROM ({union_sql}) as combined ORDER BY log_time DESC LIMIT :start, :length")
+            final_sql = text(f"""
+                SELECT *
+                FROM ({union_sql}) AS combined
+                ORDER BY log_time DESC
+                LIMIT :start, :length
+            """)
+
             logs = conn.execute(final_sql, sql_params).fetchall()
+            found_sns_in_result = set()
+            if logs:
+                found_sns_in_result = set([row[2] for row in logs])
 
-            # 7.差异比对
-            if is_batch_mode and logs:
-                check_subqueries = []
-                for y in target_years:
-                    table_name = f"log_index_{y}"
-                    if y not in db_years: continue
-                    placeholders = ", ".join([f":sn_b_{i}" for i in range(len(sn_list))])
-                    check_subqueries.append(f"SELECT DISTINCT sn FROM `{table_name}` WHERE sn IN ({placeholders})")
-                if check_subqueries:
-                    check_union_sql = text(" UNION ".join(check_subqueries))
-                    # 仅需要传递 sn_b_xx 的映射参数字典
-                    check_params = {f"sn_b_{i}": sn_list[i] for i in range(len(sn_list))}
-                    db_sns = conn.execute(check_union_sql, check_params).fetchall()
-                    found_sns = set([row[0] for row in db_sns])
-                    requested_sns = set(sn_list)
-                    # 差集计算
-                    missing_sns = list(requested_sns - found_sns)
+            requested_sns = set(sn_list)
+            # missing / found
+            if is_batch_mode:
+                missing_sns = list(requested_sns - found_sns_in_result)
+                found_sns = list(found_sns_in_result)
+            # 统计数量
+            records_filtered = len(logs) if is_blank_search else len(logs)
 
-        # 8. 格式化输出
+        # 格式化数据
         data = [{
             "log_time": l[0].strftime('%Y-%m-%d %H:%M:%S') if l[0] else "",
-            "server": l[1], "sn": l[2], "pn": l[3], "status": l[4], "stage": l[5], "path": l[6]
+            "server": l[1],
+            "sn": l[2],
+            "pn": l[3],
+            "status": l[4],
+            "stage": l[5],
+            "path": l[6]
         } for l in logs]
 
+        message = ""
+
+        if is_batch_mode:
+            if not logs:
+                message = "No records found for all SNs"
+            elif missing_sns:
+                preview = ", ".join(missing_sns[:5])
+                message = f"Some SN(s) not found: {preview}"
+        else:
+            if not logs:
+                message = "No data found"
         return jsonify({
             "draw": draw,
             "recordsTotal": records_filtered,
             "recordsFiltered": records_filtered,
             "data": data,
-            "missing_sns": missing_sns
+
+            "found_sns": found_sns,
+            "missing_sns": missing_sns,
+
+            "message": message,
+            "success": True
         })
 
     except Exception as e:
-        return jsonify({"draw": draw, "error": str(e), "data": []})
+        return jsonify({
+            "draw": draw,
+            "error": str(e),
+            "data": [],
+            "message": "Server error",
+            "success": False
+        })
 
 @search_bp.route('/api/download/<server_name>/<path:rel_path>')
 def download_log(server_name, rel_path):
