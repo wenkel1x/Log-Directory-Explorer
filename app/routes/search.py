@@ -53,17 +53,15 @@ def get_servers():
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)})
 
-@search_bp.route('/api/logs_server_side', methods=['POST'])
-def logs_server_side():
-    from datetime import datetime
+@search_bp.route('/api/logs_hybrid', methods=['POST'])
+def logs_hybrid():
     from sqlalchemy import text
 
     project_key = request.form.get('project_key')
-    draw = request.form.get('draw', type=int)
     start = request.form.get('start', type=int, default=0)
-    length = request.form.get('length', type=int, default=50)
+    length = request.form.get('length', type=int, default=25)
+    last_time = request.form.get('last_time')
 
-    # 基础过滤参数
     s_pn = request.form.get('s_pn')
     s_sn_raw = request.form.get('s_sn')
     s_machine = request.form.get('s_machine')
@@ -71,186 +69,170 @@ def logs_server_side():
     s_stage = request.form.get('s_stage')
     s_year = request.form.get('s_year')
 
-    # 处理 SN 列表
+    # SN处理
     sn_list = []
     if s_sn_raw:
-        sn_list = [sn.strip() for sn in s_sn_raw.split(',') if sn.strip()]
+        sn_list = [sn.strip() for sn in s_sn_raw.split(',') if sn.strip()][:500]
 
-    # 限制 SN 数量
-    MAX_SN = 200
-    sn_list = sn_list[:MAX_SN]
-
-    filters = {
-        "pn": s_pn if s_pn else None,
-        "machine": s_machine if s_machine else None,
-        "status": s_status if s_status else None,
-        "stage": s_stage if s_stage else None
-    }
-
-    is_blank_search = not (
-        filters["pn"] or filters["machine"] or
-        filters["status"] or filters["stage"] or sn_list
-    )
-
-    is_batch_mode = len(sn_list) > 1
-    missing_sns = []
-    found_sns = []
+    is_batch_mode = len(sn_list) > 0
 
     try:
         engine = get_tenant_engine(project_key)
 
         with engine.connect() as conn:
 
-            # 获取年份表
-            result = conn.execute(text("SHOW TABLES LIKE 'log_index_2%'")).fetchall()
-            db_years = []
+            # 获取年份
+            tables = conn.execute(text("SHOW TABLES LIKE 'log_index_2%'")).fetchall()
+            db_years = [int(r[0].split('_')[-1]) for r in tables if r[0] != 'log_index_template']
+            db_years.sort(reverse=True)
 
-            for row in result:
-                table_name = row[0]
-                if table_name == 'log_index_template':
-                    continue
-                parts = table_name.split('_')
-                if len(parts) >= 3 and parts[-1].isdigit():
-                    db_years.append(int(parts[-1]))
-
-            db_years = sorted(db_years, reverse=True)
-
-            # 确定查询年份
             if s_year and s_year.isdigit():
-                target_years = [int(s_year)]
-            else:
-                if is_blank_search:
-                    target_years = [db_years[0]] if db_years else [datetime.now().year]
-                else:
-                    target_years = db_years
+                db_years = [int(s_year)]
 
-            subqueries = []
-            sql_params = {"start": start, "length": length}
+            # =====================================================
+            #模式1：批量 SN → 集合分页（关键修复）
+            # =====================================================
+            if is_batch_mode:
+                subqueries = []
+                params = {"start": start, "length": length}
 
-            # 构建查询
-            for y in target_years:
-                if y not in db_years:
-                    continue
+                for y in db_years:
+                
+                    where = []
 
-                table_name = f"log_index_{y}"
-                where = ["1=1"]
-
-                if filters["pn"]:
-                    where.append("pn = :pn")
-                    sql_params["pn"] = filters["pn"]
-
-                if filters["machine"]:
-                    where.append("server_name = :machine")
-                    sql_params["machine"] = filters["machine"]
-
-                if filters["status"]:
-                    where.append("status = :status")
-                    sql_params["status"] = filters["status"]
-
-                if filters["stage"]:
-                    where.append("stage = :stage")
-                    sql_params["stage"] = filters["stage"]
-                if len(sn_list) == 1:
-                    where.append("sn LIKE :sn_single")
-                    sql_params["sn_single"] = f"{sn_list[0]}%"
-
-                elif is_batch_mode:
-                    like_clauses = []
+                    # SN 前缀匹配
+                    sn_clauses = []
                     for i, sn in enumerate(sn_list):
-                        key = f"sn_b_{i}"
-                        like_clauses.append(f"sn LIKE :{key}")
-                        sql_params[key] = f"{sn}%"
-                    where.append("(" + " OR ".join(like_clauses) + ")")
+                        key = f"sn_{i}"
+                        params[key] = sn + "%"
+                        sn_clauses.append(f"sn LIKE :{key}")
 
-                # 每表限制
-                sql_line = f"""
-                (
-                    SELECT log_time, server_name, sn, pn, status, stage, relative_path
-                    FROM `{table_name}`
-                    WHERE {' AND '.join(where)}
+                    where.append("(" + " OR ".join(sn_clauses) + ")")
+
+                    # 其他过滤
+                    if s_pn:
+                        where.append("pn = :pn")
+                        params["pn"] = s_pn
+
+                    if s_machine:
+                        where.append("server_name = :machine")
+                        params["machine"] = s_machine
+
+                    if s_status:
+                        where.append("status = :status")
+                        params["status"] = s_status
+
+                    if s_stage:
+                        where.append("stage = :stage")
+                        params["stage"] = s_stage
+
+                    subqueries.append(f"""
+                        SELECT log_time, server_name, sn, pn, status, stage, relative_path
+                        FROM log_index_{y}
+                        WHERE {' AND '.join(where)}
+                    """)
+
+                union_sql = " UNION ALL ".join(subqueries)
+
+                final_sql = text(f"""
+                    SELECT * FROM ({union_sql}) t
                     ORDER BY log_time DESC
-                    LIMIT 5000
-                )
-                """
-                subqueries.append(sql_line)
+                    LIMIT :start, :length
+                """)
 
-            if not subqueries:
+                logs = conn.execute(final_sql, params).fetchall()
+
+                missing_sns = []
+                if sn_list:
+                    found_set = set([r[2] for r in logs])
+                    requested_set = set(sn_list)
+                    missing_sns = list(requested_set - found_set)
+
+                # fake total（不COUNT）
+                total = start + length * 5 if len(logs) == length else start + len(logs)
+
+                data = [{
+                    "log_time": r[0].strftime('%Y-%m-%d %H:%M:%S') if r[0] else "",
+                    "server": r[1],
+                    "sn": r[2],
+                    "pn": r[3],
+                    "status": r[4],
+                    "stage": r[5],
+                    "path": r[6]
+                } for r in logs]
+
                 return jsonify({
-                    "draw": draw,
-                    "recordsTotal": 0,
-                    "recordsFiltered": 0,
-                    "data": [],
-                    "message": "No data found",
-                    "found_sns": [],
-                    "missing_sns": [],
-                    "success": True
+                    "mode": "batch",
+                    "data": data,
+                    "recordsTotal": total,
+                    "recordsFiltered": total,
+                    "missing_sns": missing_sns
                 })
 
-            # UNION 查询
-            union_sql = " UNION ALL ".join(subqueries)
+            # =====================================================
+            # 模式2：普通浏览 → cursor
+            # =====================================================
+            else:
 
-            final_sql = text(f"""
-                SELECT *
-                FROM ({union_sql}) AS combined
-                ORDER BY log_time DESC
-                LIMIT :start, :length
-            """)
+                buffer = []
 
-            logs = conn.execute(final_sql, sql_params).fetchall()
-            found_sns_in_result = set()
-            if logs:
-                found_sns_in_result = set([row[2] for row in logs])
+                for y in db_years:
+                    if len(buffer) >= length:
+                        break
 
-            requested_sns = set(sn_list)
-            # missing / found
-            if is_batch_mode:
-                missing_sns = list(requested_sns - found_sns_in_result)
-                found_sns = list(found_sns_in_result)
-            # 统计数量
-            records_filtered = len(logs) if is_blank_search else len(logs)
+                    where = ["1=1"]
+                    params = {"limit": length}
 
-        # 格式化数据
-        data = [{
-            "log_time": l[0].strftime('%Y-%m-%d %H:%M:%S') if l[0] else "",
-            "server": l[1],
-            "sn": l[2],
-            "pn": l[3],
-            "status": l[4],
-            "stage": l[5],
-            "path": l[6]
-        } for l in logs]
+                    if last_time:
+                        where.append("log_time < :last_time")
+                        params["last_time"] = last_time
 
-        message = ""
+                    if s_pn:
+                        where.append("pn = :pn")
+                        params["pn"] = s_pn
+                    if s_machine:
+                        where.append("server_name = :machine")
+                        params["machine"] = s_machine
+                    if s_status:
+                        where.append("status = :status")
+                        params["status"] = s_status
+                    if s_stage:
+                        where.append("stage = :stage")
+                        params["stage"] = s_stage
 
-        if is_batch_mode:
-            if not logs:
-                message = "No records found for all SNs"
-            elif missing_sns:
-                preview = ", ".join(missing_sns[:5])
-                message = f"Some SN(s) not found: {preview}"
-        else:
-            if not logs:
-                message = "No data found"
-        return jsonify({
-            "draw": draw,
-            "recordsTotal": records_filtered,
-            "recordsFiltered": records_filtered,
-            "data": data,
+                    sql = text(f"""
+                        SELECT log_time, server_name, sn, pn, status, stage, relative_path
+                        FROM log_index_{y}
+                        WHERE {' AND '.join(where)}
+                        ORDER BY log_time DESC
+                        LIMIT :limit
+                    """)
 
-            "found_sns": found_sns,
-            "missing_sns": missing_sns,
+                    rows = conn.execute(sql, params).fetchall()
+                    buffer.extend(rows)
 
-            "message": message,
-            "success": True
-        })
+                buffer.sort(key=lambda x: x[0], reverse=True)
+
+                data = [{
+                    "log_time": r[0].strftime('%Y-%m-%d %H:%M:%S') if r[0] else "",
+                    "server": r[1],
+                    "sn": r[2],
+                    "pn": r[3],
+                    "status": r[4],
+                    "stage": r[5],
+                    "path": r[6]
+                } for r in buffer[:length]]
+
+                return jsonify({
+                    "mode": "cursor",
+                    "data": data,
+                    "has_more": len(data) == length
+                })
 
     except Exception as e:
         return jsonify({
-            "draw": draw,
             "error": str(e),
-            "data": [],
-            "message": "Server error",
-            "success": False
+            "data": []
         })
 
 @search_bp.route('/api/download/<server_name>/<path:rel_path>')
