@@ -175,15 +175,16 @@ $(document).ready(function() {
     window.openPreview = function(server, path) {
         $('#previewContent').text('Loading from Memory...');
         $('#previewModal').modal('show');
-
-        //预览日志接口：追加隔离令牌
-        $.get('/api/preview_log', { server: server, path: path, project_key: CURRENT_PROJECT_KEY }, function(data) {
-            if (data.content) {
-                $('#previewTitle').text("Preview: " + data.filename);
-                $('#previewContent').text(data.content);
-            } else {
-                $('#previewContent').text("Error: " + (data.error || "Failed to load log content."));
-            }
+        let loadingTimer = setTimeout(() => {
+            $('#previewContent').text("Loading...");
+        }, 100);
+        $.get('/api/preview_log', {
+            server: server,
+            path: path,
+            project_key: CURRENT_PROJECT_KEY
+        },function(text) {
+        clearTimeout(loadingTimer);
+        $('#previewContent')[0].textContent = text || "Error";
         });
     };
 

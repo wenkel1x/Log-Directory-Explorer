@@ -199,12 +199,14 @@ function initDataTable() {
 // preview
 function openPreview(server, path) {
     $('#previewModal').modal('show');
-    $('#previewContent').text("Loading...");
-
+    let loadingTimer = setTimeout(() => {
+            $('#previewContent').text("Loading...");
+    }, 100);
     $.get('/api/preview_log', {
         server, path,
         project_key: CURRENT_PROJECT_KEY
-    }, function(res) {
-        $('#previewContent').text(res.content || "Error");
+    }, function(text) {
+        clearTimeout(loadingTimer);
+        $('#previewContent')[0].textContent = text || "Error";
     });
 }

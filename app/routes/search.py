@@ -74,14 +74,13 @@ def logs_hybrid():
     if s_sn_raw:
         sn_list = [sn.strip() for sn in s_sn_raw.split(',') if sn.strip()][:500]
 
-    is_batch_mode = len(sn_list) > 0
+    is_batch = len(sn_list) > 0
 
     try:
         engine = get_tenant_engine(project_key)
-
         with engine.connect() as conn:
 
-            # 获取年份
+            # 年份
             tables = conn.execute(text("SHOW TABLES LIKE 'log_index_2%'")).fetchall()
             db_years = [int(r[0].split('_')[-1]) for r in tables if r[0] != 'log_index_template']
             db_years.sort(reverse=True)
@@ -89,50 +88,76 @@ def logs_hybrid():
             if s_year and s_year.isdigit():
                 db_years = [int(s_year)]
 
-            # =====================================================
-            #模式1：批量 SN → 集合分页（关键修复）
-            # =====================================================
-            if is_batch_mode:
-                subqueries = []
-                params = {"start": start, "length": length}
+            # ===================================================
+            # 批量 SN 查询
+            # ===================================================
+            if is_batch:
+
+                sub_sql_list = []
+                all_params = {
+                    "start": start,
+                    "length": length
+                }
+
+                param_index = 0  #避免重名关键
 
                 for y in db_years:
-                
-                    where = []
 
-                    # SN 前缀匹配
-                    sn_clauses = []
-                    for i, sn in enumerate(sn_list):
-                        key = f"sn_{i}"
-                        params[key] = sn + "%"
-                        sn_clauses.append(f"sn LIKE :{key}")
+                    where = ["1=1"]
+                    local_params = {}
 
-                    where.append("(" + " OR ".join(sn_clauses) + ")")
+                    # SN条件
+                    if len(sn_list) == 1:
+                        key = f"sn_{param_index}"
+                        where.append(f"sn LIKE :{key}")
+                        local_params[key] = sn_list[0] + "%"
+                        param_index += 1
 
-                    # 其他过滤
+                    elif len(sn_list) > 1:
+                        keys = []
+                        for sn in sn_list:
+                            key = f"sn_{param_index}"
+                            keys.append(f":{key}")
+                            local_params[key] = sn
+                            param_index += 1
+                        where.append(f"sn IN ({','.join(keys)})")
+
+                    # 通用过滤
                     if s_pn:
-                        where.append("pn = :pn")
-                        params["pn"] = s_pn
+                        key = f"pn_{param_index}"
+                        where.append(f"pn = :{key}")
+                        local_params[key] = s_pn
+                        param_index += 1
 
                     if s_machine:
-                        where.append("server_name = :machine")
-                        params["machine"] = s_machine
+                        key = f"machine_{param_index}"
+                        where.append(f"server_name = :{key}")
+                        local_params[key] = s_machine
+                        param_index += 1
 
                     if s_status:
-                        where.append("status = :status")
-                        params["status"] = s_status
+                        key = f"status_{param_index}"
+                        where.append(f"status = :{key}")
+                        local_params[key] = s_status
+                        param_index += 1
 
                     if s_stage:
-                        where.append("stage = :stage")
-                        params["stage"] = s_stage
+                        key = f"stage_{param_index}"
+                        where.append(f"stage = :{key}")
+                        local_params[key] = s_stage
+                        param_index += 1
 
-                    subqueries.append(f"""
+                    sql = f"""
                         SELECT log_time, server_name, sn, pn, status, stage, relative_path
                         FROM log_index_{y}
                         WHERE {' AND '.join(where)}
-                    """)
+                    """
 
-                union_sql = " UNION ALL ".join(subqueries)
+                    sub_sql_list.append(sql)
+                    all_params.update(local_params)
+
+                # UNION
+                union_sql = " UNION ALL ".join(sub_sql_list)
 
                 final_sql = text(f"""
                     SELECT * FROM ({union_sql}) t
@@ -140,16 +165,30 @@ def logs_hybrid():
                     LIMIT :start, :length
                 """)
 
-                logs = conn.execute(final_sql, params).fetchall()
+                logs = conn.execute(final_sql, all_params).fetchall()
 
-                missing_sns = []
-                if sn_list:
-                    found_set = set([r[2] for r in logs])
-                    requested_set = set(sn_list)
-                    missing_sns = list(requested_set - found_set)
+                # missing SN
+                placeholders = []
+                check_params = {}
+                for i, sn in enumerate(sn_list):
+                    key = f"chk_sn_{i}"
+                    placeholders.append(f":{key}")
+                    check_params[key] = sn
+                check_sql = text(f"""
+                    SELECT DISTINCT sn
+                    FROM (
+                        {" UNION ALL ".join([
+                            f"SELECT sn FROM log_index_{y} WHERE sn IN ({','.join(placeholders)})"
+                            for y in db_years
+                        ])}
+                    ) t
+                """)
+                rows = conn.execute(check_sql, check_params).fetchall()
+                found_all = set([r[0] for r in rows])
+                missing_sns = list(set(sn_list) - found_all)
 
-                # fake total（不COUNT）
-                total = start + length * 5 if len(logs) == length else start + len(logs)
+                # fake total
+                total = start + (length * 5 if len(logs) == length else len(logs))
 
                 data = [{
                     "log_time": r[0].strftime('%Y-%m-%d %H:%M:%S') if r[0] else "",
@@ -168,14 +207,11 @@ def logs_hybrid():
                     "recordsFiltered": total,
                     "missing_sns": missing_sns
                 })
-
             # =====================================================
             # 模式2：普通浏览 → cursor
             # =====================================================
             else:
-
                 buffer = []
-
                 for y in db_years:
                     if len(buffer) >= length:
                         break
