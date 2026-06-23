@@ -56,6 +56,7 @@ def get_servers():
 @search_bp.route('/api/logs_hybrid', methods=['POST'])
 def logs_hybrid():
     from sqlalchemy import text
+    from flask import request, jsonify
 
     project_key = request.form.get('project_key')
     start = request.form.get('start', type=int, default=0)
@@ -69,7 +70,7 @@ def logs_hybrid():
     s_stage = request.form.get('s_stage')
     s_year = request.form.get('s_year')
 
-    # SN处理
+    # SN 处理
     sn_list = []
     if s_sn_raw:
         sn_list = [sn.strip() for sn in s_sn_raw.split(',') if sn.strip()][:500]
@@ -80,7 +81,7 @@ def logs_hybrid():
         engine = get_tenant_engine(project_key)
         with engine.connect() as conn:
 
-            # 年份
+            # 获取物理年份表
             tables = conn.execute(text("SHOW TABLES LIKE 'log_index_2%'")).fetchall()
             db_years = [int(r[0].split('_')[-1]) for r in tables if r[0] != 'log_index_template']
             db_years.sort(reverse=True)
@@ -89,30 +90,26 @@ def logs_hybrid():
                 db_years = [int(s_year)]
 
             # ===================================================
-            # 批量 SN 查询
+            # 模式 1：批量 SN 查询（精确分页模式）
             # ===================================================
             if is_batch:
-
                 sub_sql_list = []
                 all_params = {
                     "start": start,
                     "length": length
                 }
-
-                param_index = 0  #避免重名关键
+                param_index = 0
 
                 for y in db_years:
-
                     where = ["1=1"]
                     local_params = {}
 
-                    # SN条件
+                    # SN 条件过滤
                     if len(sn_list) == 1:
                         key = f"sn_{param_index}"
                         where.append(f"sn LIKE :{key}")
                         local_params[key] = sn_list[0] + "%"
                         param_index += 1
-
                     elif len(sn_list) > 1:
                         keys = []
                         for sn in sn_list:
@@ -128,19 +125,16 @@ def logs_hybrid():
                         where.append(f"pn = :{key}")
                         local_params[key] = s_pn
                         param_index += 1
-
                     if s_machine:
                         key = f"machine_{param_index}"
                         where.append(f"server_name = :{key}")
                         local_params[key] = s_machine
                         param_index += 1
-
                     if s_status:
                         key = f"status_{param_index}"
                         where.append(f"status = :{key}")
                         local_params[key] = s_status
                         param_index += 1
-
                     if s_stage:
                         key = f"stage_{param_index}"
                         where.append(f"stage = :{key}")
@@ -152,77 +146,69 @@ def logs_hybrid():
                         FROM log_index_{y}
                         WHERE {' AND '.join(where)}
                     """
-
                     sub_sql_list.append(sql)
                     all_params.update(local_params)
 
-                # UNION
+                if not sub_sql_list:
+                    return jsonify({"mode": "batch", "data": [], "recordsTotal": 0, "recordsFiltered": 0, "missing_sns": sn_list})
+
                 union_sql = " UNION ALL ".join(sub_sql_list)
 
+                # 利用带索引的 SN 过滤条件，快速获取准确的 COUNT 总数
+                count_sql = text(f"SELECT COUNT(*) FROM ({union_sql}) t")
+                total_records = conn.execute(count_sql, all_params).scalar()
+
+                # 数据分页查询
                 final_sql = text(f"""
                     SELECT * FROM ({union_sql}) t
                     ORDER BY log_time DESC
                     LIMIT :start, :length
                 """)
-
                 logs = conn.execute(final_sql, all_params).fetchall()
 
-                # missing SN
-                placeholders = []
+                # 检查缺失 SN
+                check_sub_queries = []
                 check_params = {}
-                for i, sn in enumerate(sn_list):
-                    key = f"chk_sn_{i}"
-                    placeholders.append(f":{key}")
-                    check_params[key] = sn
-                check_sql = text(f"""
-                    SELECT DISTINCT sn
-                    FROM (
-                        {" UNION ALL ".join([
-                            f"SELECT sn FROM log_index_{y} WHERE sn IN ({','.join(placeholders)})"
-                            for y in db_years
-                        ])}
-                    ) t
-                """)
+                chk_idx = 0
+                for y in db_years:
+                    placeholders = []
+                    for sn in sn_list:
+                        key = f"chk_{y}_{chk_idx}"
+                        placeholders.append(f":{key}")
+                        check_params[key] = sn
+                        chk_idx += 1
+                    check_sub_queries.append(f"SELECT sn FROM log_index_{y} WHERE sn IN ({','.join(placeholders)})")
+
+                check_sql = text(f"SELECT DISTINCT sn FROM ({' UNION ALL '.join(check_sub_queries)}) t")
                 rows = conn.execute(check_sql, check_params).fetchall()
                 found_all = set([r[0] for r in rows])
                 missing_sns = list(set(sn_list) - found_all)
 
-                # fake total
-                total = start + (length * 5 if len(logs) == length else len(logs))
-
                 data = [{
                     "log_time": r[0].strftime('%Y-%m-%d %H:%M:%S') if r[0] else "",
-                    "server": r[1],
-                    "sn": r[2],
-                    "pn": r[3],
-                    "status": r[4],
-                    "stage": r[5],
-                    "path": r[6]
+                    "server": r[1], "sn": r[2], "pn": r[3], "status": r[4], "stage": r[5], "path": r[6]
                 } for r in logs]
 
                 return jsonify({
                     "mode": "batch",
                     "data": data,
-                    "recordsTotal": total,
-                    "recordsFiltered": total,
+                    "recordsTotal": total_records,
+                    "recordsFiltered": total_records,
                     "missing_sns": missing_sns
                 })
+
             # =====================================================
-            # 模式2：普通浏览 → cursor
+            # 模式 2：普通浏览模式（游标流式分页模式）
             # =====================================================
             else:
                 buffer = []
                 for y in db_years:
-                    if len(buffer) >= length:
-                        break
-
                     where = ["1=1"]
                     params = {"limit": length}
 
                     if last_time:
                         where.append("log_time < :last_time")
                         params["last_time"] = last_time
-
                     if s_pn:
                         where.append("pn = :pn")
                         params["pn"] = s_pn
@@ -247,29 +233,23 @@ def logs_hybrid():
                     rows = conn.execute(sql, params).fetchall()
                     buffer.extend(rows)
 
-                buffer.sort(key=lambda x: x[0], reverse=True)
+                # 合并多张年表的数据进行内存统一倒序排序
+                buffer.sort(key=lambda x: x[0] if x[0] else '', reverse=True)
+                result_rows = buffer[:length]
 
                 data = [{
                     "log_time": r[0].strftime('%Y-%m-%d %H:%M:%S') if r[0] else "",
-                    "server": r[1],
-                    "sn": r[2],
-                    "pn": r[3],
-                    "status": r[4],
-                    "stage": r[5],
-                    "path": r[6]
-                } for r in buffer[:length]]
+                    "server": r[1], "sn": r[2], "pn": r[3], "status": r[4], "stage": r[5], "path": r[6]
+                } for r in result_rows]
 
                 return jsonify({
                     "mode": "cursor",
                     "data": data,
-                    "has_more": len(data) == length
+                    "has_more": len(buffer) > length
                 })
 
     except Exception as e:
-        return jsonify({
-            "error": str(e),
-            "data": []
-        })
+        return jsonify({"error": str(e), "data": []}), 500
 
 @search_bp.route('/api/download/<server_name>/<path:rel_path>')
 def download_log(server_name, rel_path):
