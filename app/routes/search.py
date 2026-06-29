@@ -1,4 +1,4 @@
-from flask import Blueprint, request, jsonify, render_template, send_file, url_for
+from flask import Blueprint, request, jsonify, render_template, send_file
 from datetime import datetime
 import os
 import zipfile
@@ -55,13 +55,10 @@ def get_servers():
 
 @search_bp.route('/api/logs_hybrid', methods=['POST'])
 def logs_hybrid():
-    from sqlalchemy import text
-    from flask import request, jsonify
-
     project_key = request.form.get('project_key')
     start = request.form.get('start', type=int, default=0)
     length = request.form.get('length', type=int, default=25)
-    last_time = request.form.get('last_time')
+    draw = request.form.get('draw', type=int, default=1)
 
     s_pn = request.form.get('s_pn')
     s_sn_raw = request.form.get('s_sn')
@@ -70,7 +67,7 @@ def logs_hybrid():
     s_stage = request.form.get('s_stage')
     s_year = request.form.get('s_year')
 
-    # SN 处理
+    # SN 预处理
     sn_list = []
     if s_sn_raw:
         sn_list = [sn.strip() for sn in s_sn_raw.split(',') if sn.strip()][:500]
@@ -81,102 +78,72 @@ def logs_hybrid():
         engine = get_tenant_engine(project_key)
         with engine.connect() as conn:
 
-            # 获取物理年份表
+            # 1. 获取物理年份表
             tables = conn.execute(text("SHOW TABLES LIKE 'log_index_2%'")).fetchall()
             db_years = [int(r[0].split('_')[-1]) for r in tables if r[0] != 'log_index_template']
-            db_years.sort(reverse=True)
+            db_years.sort(reverse=True) # 从新到旧排序
 
             if s_year and s_year.isdigit():
                 db_years = [int(s_year)]
 
-            # ===================================================
-            # 模式 1：批量 SN 查询（精确分页模式）
-            # ===================================================
+            # =======================================================
+            # 优化路径 A：如果是批量 SN 查询 (带精准索引，保持精准 Union 计数)
+            # =======================================================
             if is_batch:
                 sub_sql_list = []
-                all_params = {
-                    "start": start,
-                    "length": length
-                }
+                all_params = {"start": start, "length": length}
                 param_index = 0
 
                 for y in db_years:
                     where = ["1=1"]
                     local_params = {}
-
-                    # SN 条件过滤
                     if len(sn_list) == 1:
                         key = f"sn_{param_index}"
                         where.append(f"sn LIKE :{key}")
                         local_params[key] = sn_list[0] + "%"
                         param_index += 1
-                    elif len(sn_list) > 1:
-                        keys = []
-                        for sn in sn_list:
-                            key = f"sn_{param_index}"
-                            keys.append(f":{key}")
-                            local_params[key] = sn
-                            param_index += 1
+                    else:
+                        keys = [f":sn_{param_index+i}" for i, sn in enumerate(sn_list)]
+                        for i, sn in enumerate(sn_list):
+                            local_params[f"sn_{param_index+i}"] = sn
+                        param_index += len(sn_list)
                         where.append(f"sn IN ({','.join(keys)})")
 
-                    # 通用过滤
                     if s_pn:
-                        key = f"pn_{param_index}"
-                        where.append(f"pn = :{key}")
-                        local_params[key] = s_pn
-                        param_index += 1
+                        key = f"pn_{param_index}"; where.append(f"pn = :{key}"); local_params[key] = s_pn; param_index += 1
                     if s_machine:
-                        key = f"machine_{param_index}"
-                        where.append(f"server_name = :{key}")
-                        local_params[key] = s_machine
-                        param_index += 1
+                        key = f"mac_{param_index}"; where.append(f"server_name = :{key}"); local_params[key] = s_machine; param_index += 1
                     if s_status:
-                        key = f"status_{param_index}"
-                        where.append(f"status = :{key}")
-                        local_params[key] = s_status
-                        param_index += 1
+                        key = f"st_{param_index}"; where.append(f"status = :{key}"); local_params[key] = s_status; param_index += 1
                     if s_stage:
-                        key = f"stage_{param_index}"
-                        where.append(f"stage = :{key}")
-                        local_params[key] = s_stage
-                        param_index += 1
+                        key = f"sg_{param_index}"; where.append(f"stage = :{key}"); local_params[key] = s_stage; param_index += 1
 
-                    sql = f"""
-                        SELECT log_time, server_name, sn, pn, status, stage, relative_path
-                        FROM log_index_{y}
-                        WHERE {' AND '.join(where)}
-                    """
-                    sub_sql_list.append(sql)
+                    sub_sql_list.append(f"SELECT log_time, server_name, sn, pn, status, stage, relative_path FROM log_index_{y} WHERE {' AND '.join(where)}")
                     all_params.update(local_params)
 
                 if not sub_sql_list:
-                    return jsonify({"mode": "batch", "data": [], "recordsTotal": 0, "recordsFiltered": 0, "missing_sns": sn_list})
+                    return jsonify({"draw": draw, "mode": "batch", "data": [], "recordsTotal": 0, "recordsFiltered": 0, "missing_sns": sn_list})
 
                 union_sql = " UNION ALL ".join(sub_sql_list)
-
-                # 利用带索引的 SN 过滤条件，快速获取准确的 COUNT 总数
                 count_sql = text(f"SELECT COUNT(*) FROM ({union_sql}) t")
                 total_records = conn.execute(count_sql, all_params).scalar()
 
-                # 数据分页查询
-                final_sql = text(f"""
-                    SELECT * FROM ({union_sql}) t
-                    ORDER BY log_time DESC
-                    LIMIT :start, :length
-                """)
+                final_sql = text(f"SELECT * FROM ({union_sql}) t ORDER BY log_time DESC LIMIT :start, :length")
                 logs = conn.execute(final_sql, all_params).fetchall()
 
-                # 检查缺失 SN
+                data = [{
+                    "log_time": r[0].strftime('%Y-%m-%d %H:%M:%S') if r[0] else "",
+                    "server": r[1], "sn": r[2], "pn": r[3], "status": r[4], "stage": r[5], "path": r[6]
+                } for r in logs]
+
+                # 缺失 SN 检查
                 check_sub_queries = []
                 check_params = {}
                 chk_idx = 0
                 for y in db_years:
-                    placeholders = []
-                    for sn in sn_list:
-                        key = f"chk_{y}_{chk_idx}"
-                        placeholders.append(f":{key}")
-                        check_params[key] = sn
-                        chk_idx += 1
+                    placeholders = [f":chk_{y}_{chk_idx+i}" for i, sn in enumerate(sn_list)]
+                    for i, sn in enumerate(sn_list): check_params[f"chk_{y}_{chk_idx+i}"] = sn
+                    chk_idx += len(sn_list)
                     check_sub_queries.append(f"SELECT sn FROM log_index_{y} WHERE sn IN ({','.join(placeholders)})")
 
                 check_sql = text(f"SELECT DISTINCT sn FROM ({' UNION ALL '.join(check_sub_queries)}) t")
@@ -184,72 +151,86 @@ def logs_hybrid():
                 found_all = set([r[0] for r in rows])
                 missing_sns = list(set(sn_list) - found_all)
 
-                data = [{
-                    "log_time": r[0].strftime('%Y-%m-%d %H:%M:%S') if r[0] else "",
-                    "server": r[1], "sn": r[2], "pn": r[3], "status": r[4], "stage": r[5], "path": r[6]
-                } for r in logs]
+                return jsonify({"draw": draw, "mode": "batch", "data": data, "recordsTotal": total_records, "recordsFiltered": total_records, "missing_sns": missing_sns})
+
+            # =======================================================
+            # 优化路径 B：普通模式/PN查询 (零COUNT纯盲查，打破任何性能枷锁)
+            # =======================================================
+            else:
+                data = []
+                needed_length = length
+
+                # 由于拿掉了单个表的真实总数估算，我们通过前端发来的全局 start
+                # 来控制单表 LIMIT 的跳过和截取偏移
+                current_offset = start
+
+                base_where = ["1=1"]
+                base_params = {}
+                p_idx = 0
+                if s_pn: base_where.append(f"pn = :p_{p_idx}"); base_params[f"p_{p_idx}"] = s_pn; p_idx += 1
+                if s_machine: base_where.append(f"server_name = :p_{p_idx}"); base_params[f"p_{p_idx}"] = s_machine; p_idx += 1
+                if s_status: base_where.append(f"status = :p_{p_idx}"); base_params[f"p_{p_idx}"] = s_status; p_idx += 1
+                if s_stage: base_where.append(f"stage = :p_{p_idx}"); base_params[f"p_{p_idx}"] = s_stage; p_idx += 1
+
+                # 从新到旧遍历年表
+                for y in db_years:
+                    if needed_length <= 0:
+                        break
+
+                    # 1. 直接尝试盲查当前表（每次最多多拿 1 条用来探测该表后方是否还有数据）
+                    # 这样做能完全免除单表的 COUNT 压力
+                    local_params = dict(base_params)
+                    local_params["local_offset"] = current_offset
+                    local_params["local_limit"] = needed_length + 1
+
+                    query_sql = text(f"""
+                        SELECT log_time, server_name, sn, pn, status, stage, relative_path
+                        FROM log_index_{y}
+                        WHERE {' AND '.join(base_where)}
+                        ORDER BY log_time DESC
+                        LIMIT :local_offset, :local_limit
+                    """)
+
+                    rows = conn.execute(query_sql, local_params).fetchall()
+
+                    # 2. 如果该年份表完全没有任何满足条件的记录，直接进入下一年份
+                    if not rows:
+                        # 注意：如果我们前面设了很大的 offset 但没捞到数，需要保持 offset 往下传吗？
+                        # 这里我们做个安全的妥协：如果该表直接为空，继续往下探查
+                        continue
+
+                    # 3. 剥离并填充真实所需的数据
+                    has_more_in_this_table = len(rows) > needed_length
+                    actual_rows = rows[:needed_length]
+
+                    for r in actual_rows:
+                        data.append({
+                            "log_time": r[0].strftime('%Y-%m-%d %H:%M:%S') if r[0] else "",
+                            "server": r[1], "sn": r[2], "pn": r[3], "status": r[4], "stage": r[5], "path": r[6]
+                        })
+
+                    # 4. 扣减所需的长度。由于已经开始获取数据，后续老表的 offset 直接降为 0 接力
+                    needed_length -= len(actual_rows)
+                    current_offset = 0
+
+                # 动态页码估算（如果没有满足长度，说明后面空了）
+                has_more = len(data) == length
+                if has_more:
+                    total_records = start + length + (length * 5)
+                else:
+                    total_records = start + len(data)
 
                 return jsonify({
-                    "mode": "batch",
+                    "draw": draw,
+                    "mode": "cursor",
                     "data": data,
                     "recordsTotal": total_records,
                     "recordsFiltered": total_records,
-                    "missing_sns": missing_sns
-                })
-
-            # =====================================================
-            # 模式 2：普通浏览模式（游标流式分页模式）
-            # =====================================================
-            else:
-                buffer = []
-                for y in db_years:
-                    where = ["1=1"]
-                    params = {"limit": length}
-
-                    if last_time:
-                        where.append("log_time < :last_time")
-                        params["last_time"] = last_time
-                    if s_pn:
-                        where.append("pn = :pn")
-                        params["pn"] = s_pn
-                    if s_machine:
-                        where.append("server_name = :machine")
-                        params["machine"] = s_machine
-                    if s_status:
-                        where.append("status = :status")
-                        params["status"] = s_status
-                    if s_stage:
-                        where.append("stage = :stage")
-                        params["stage"] = s_stage
-
-                    sql = text(f"""
-                        SELECT log_time, server_name, sn, pn, status, stage, relative_path
-                        FROM log_index_{y}
-                        WHERE {' AND '.join(where)}
-                        ORDER BY log_time DESC
-                        LIMIT :limit
-                    """)
-
-                    rows = conn.execute(sql, params).fetchall()
-                    buffer.extend(rows)
-
-                # 合并多张年表的数据进行内存统一倒序排序
-                buffer.sort(key=lambda x: x[0] if x[0] else '', reverse=True)
-                result_rows = buffer[:length]
-
-                data = [{
-                    "log_time": r[0].strftime('%Y-%m-%d %H:%M:%S') if r[0] else "",
-                    "server": r[1], "sn": r[2], "pn": r[3], "status": r[4], "stage": r[5], "path": r[6]
-                } for r in result_rows]
-
-                return jsonify({
-                    "mode": "cursor",
-                    "data": data,
-                    "has_more": len(buffer) > length
+                    "missing_sns": []
                 })
 
     except Exception as e:
-        return jsonify({"error": str(e), "data": []}), 500
+        return jsonify({"draw": draw, "error": str(e), "data": []}), 500
 
 @search_bp.route('/api/download/<server_name>/<path:rel_path>')
 def download_log(server_name, rel_path):

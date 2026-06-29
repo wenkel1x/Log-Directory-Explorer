@@ -13,33 +13,8 @@ function formatLogContent(text) {
 }
 
 // 全局状态管理
-let cursorMap = {};
 let currentPage = 1;
 let table = null;
-
-// ==========================================
-// 1. 内存日志保存方法（直接挂载到全局 window）
-// ==========================================
-window.saveLogFromMemory = function() {
-    if (document.activeElement) document.activeElement.blur();
-    const text = $('#previewContent').text();
-    if (!text || text.startsWith('Loading')) return;
-
-    const title = $('#previewTitle').text().replace("Preview: ", "").trim();
-    const filename = title || 'log_export.log';
-    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
-    const url = window.URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    setTimeout(() => {
-        document.body.removeChild(a);
-        window.URL.revokeObjectURL(url);
-    }, 200);
-};
-
 $(document).ready(function() {
     const urlParams = new URLSearchParams(window.location.search);
     const sn = urlParams.get('s_sn');
@@ -70,9 +45,8 @@ $(document).ready(function() {
     });
 });
 
-// 重置游标缓存
+// 重置页码状态
 function resetCursor() {
-    cursorMap = {};
     currentPage = 1;
 }
 
@@ -88,16 +62,16 @@ function initDataTable() {
             let page = Math.floor(data.start / data.length) + 1;
             currentPage = page;
 
-            let last_time = (page > 1) ? cursorMap[page - 1] : null;
             let cleanSn = $('#s_sn').val()
                 ? $('#s_sn').val().replace(/[\s,，;；\n\r\t]+/g, ',').replace(/^,|,$/g, '')
                 : '';
 
+            // 向后端发送标准分页请求
             $.post('/api/logs_hybrid', {
                 project_key: CURRENT_PROJECT_KEY,
                 start: data.start,
                 length: data.length,
-                last_time: last_time,
+                draw: data.draw, // 将 DataTables 流水号传给后端
                 s_year: $('#s_year').val(),
                 s_machine: $('#s_machine').val(),
                 s_pn: $('#s_pn').val(),
@@ -105,11 +79,17 @@ function initDataTable() {
                 s_stage: $('#s_stage').val(),
                 s_sn: cleanSn
             }, function(res) {
-                if (res.mode === "batch" && res.data.length === 0) {
+                // 安全兜底防御检查
+                let safeData = (res && res.data) ? res.data : [];
+                let safeTotal = (res && res.recordsTotal) ? res.recordsTotal : 0;
+                // 若后端返回异常导致缺少 draw，用请求时的流水号对齐，阻断死循环刷新
+                let safeDraw = (res && res.draw) ? res.draw : data.draw;
+
+                if (res && res.mode === "batch" && safeData.length === 0) {
                      alert("❌ No records found for all SNs.");
                 }
 
-                if (res.mode === "batch" && res.missing_sns && res.missing_sns.length > 0) {
+                if (res && res.mode === "batch" && res.missing_sns && res.missing_sns.length > 0) {
                     let preview = res.missing_sns.slice(0, 10).join('\n');
                     let msg = "⚠ Some SN(s) not found:\n\n" + preview;
                     if (res.missing_sns.length > 10) {
@@ -118,24 +98,22 @@ function initDataTable() {
                     alert(msg);
                 }
 
-                if (res.mode === "cursor") {
-                    if (res.data.length > 0) {
-                        cursorMap[page] = res.data[res.data.length - 1].log_time;
-                    }
-                    callback({
-                        draw: data.draw,
-                        data: res.data,
-                        recordsTotal: page * data.length + (res.has_more ? data.length * 5 : 0),
-                        recordsFiltered: page * data.length + (res.has_more ? data.length * 5 : 0)
-                    });
-                } else {
-                    callback({
-                        draw: data.draw,
-                        data: res.data,
-                        recordsTotal: res.recordsTotal,
-                        recordsFiltered: res.recordsFiltered
-                    });
-                }
+                // 回调给 DataTables，它会自动计算并渲染“下一页”和页码按钮
+                callback({
+                    draw: safeDraw,
+                    data: safeData,
+                    recordsTotal: safeTotal,
+                    recordsFiltered: safeTotal
+                });
+            }).fail(function(xhr, textStatus, errorThrown) {
+                console.error("请求日志接口失败:", textStatus, errorThrown);
+                // 接口故障时立刻传空，不让前端卡在 Loading 状态
+                callback({
+                    draw: data.draw,
+                    data: [],
+                    recordsTotal: 0,
+                    recordsFiltered: 0
+                });
             });
         },
 
@@ -171,24 +149,10 @@ function initDataTable() {
         dom: '<"top"l>rt<"bottom"ip><"clear">'
     });
 
-    // 监听表格重绘：翻页时自动清空表头的全选框并重置按钮状态
+    // 监听表格重绘：翻页或重置时自动清空表头的全选框并重置按钮状态
     table.on('draw', function() {
         $('#check_all').prop('checked', false);
         updateSelectedCount();
-    });
-
-    // 拦截普通游标模式跨页跳转
-    table.on('page.dt', function(e) {
-        if ($('#s_sn').val().trim()) return;
-
-        let info = table.page.info();
-        let newPage = info.page + 1;
-
-        if (Math.abs(newPage - currentPage) > 1) {
-            e.preventDefault();
-            resetCursor();
-            setTimeout(() => { table.page(0).draw(false); }, 0);
-        }
     });
 }
 
@@ -197,7 +161,6 @@ function updateSelectedCount() {
     const count = $('.row-checkbox:checked').length;
     $('#selected_count').text(count);
 
-    // 如果勾选数量大于 0 显现按钮，等于 0 则隐藏按钮
     if (count > 0) {
         $('#btn_batch_download').fadeIn(200);
     } else {
@@ -227,7 +190,7 @@ function bindSearchEvents() {
         if (!this.value.trim()) resetCursor();
     });
 
-    // 下拉选框联动
+    // 下拉选框变动联动自动搜索
     $('#searchForm').find('select').off('change').on('change', function() {
         $('#btn_search').click();
     });
@@ -258,9 +221,7 @@ function bindSearchEvents() {
         updateSelectedCount();
     });
 
-    // ==========================================
     // 批量打包下载功能
-    // ==========================================
     $('#btn_batch_download').off('click').on('click', function() {
         const btn = $(this);
         let files = [];
@@ -313,6 +274,11 @@ function bindSearchEvents() {
 // 日志预览展示
 function openPreview(server, path) {
     $('#previewModal').modal('show');
+    if (path) {
+        currentPreviewFilename = path.split('/').pop();
+    } else {
+        currentPreviewFilename = 'log_export.log';
+    }
     let loadingTimer = setTimeout(() => {
         $('#previewContent').text("Loading...");
     }, 100);
@@ -324,3 +290,24 @@ function openPreview(server, path) {
         $('#previewContent')[0].textContent = formatLogContent(text) || "Error";
     });
 }
+// ==========================================
+// 内存日志保存方法（直接挂载到全局 window）
+// ==========================================
+window.saveLogFromMemory = function() {
+    if (document.activeElement) document.activeElement.blur();
+    const text = $('#previewContent').text();
+    if (!text || text.startsWith('Loading')) return;
+    const filename = currentPreviewFilename || 'log_export.log';
+
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+        document.body.removeChild(a);
+        window.URL.revokeObjectURL(url);
+    }, 200);
+};

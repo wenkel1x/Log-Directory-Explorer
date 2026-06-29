@@ -174,6 +174,11 @@ $(document).ready(function() {
     // --- 预览逻辑 (Modal) ---
     window.openPreview = function(server, path) {
         $('#previewContent').text('Loading from Memory...');
+        if (path) {
+            currentPreviewFilename = path.split('/').pop();
+        } else {
+            currentPreviewFilename = 'log_export.log';
+        }
         $('#previewModal').modal('show');
         let loadingTimer = setTimeout(() => {
             $('#previewContent').text("Loading...");
@@ -193,8 +198,7 @@ $(document).ready(function() {
         const text = $('#previewContent').text();
         if (!text || text.startsWith('Loading')) return;
 
-        const title = $('#previewTitle').text().replace("Preview: ", "").trim();
-        const filename = title || 'log_export.log';
+        const filename = currentPreviewFilename || 'log_export.log';
         const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
         const url = window.URL.createObjectURL(blob);
         const a = document.createElement('a');
