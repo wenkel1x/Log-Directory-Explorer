@@ -2,11 +2,10 @@ from sqlalchemy import text
 import calendar
 import logging
 from app.utils.db_selector import get_tenant_engine
-from app.utils.utils import load_ip_map, CACHE_DIR
-from app.utils.smb_pool import smb_pool
 from app.services import memory_cache
 from datetime import datetime
 from app.services.search_service import get_years
+from app.services import smb_service
 
 logger = logging.getLogger(__name__)
 
@@ -155,9 +154,4 @@ def get_month_logs(project_key,pn,month,year):
     ]
 
 def preview_log(project_key,server_name,rel_path):
-    ip = load_ip_map().get(server_name)
-    if not ip:
-        raise ValueError(f"IP not found: {server_name}")
-    local_file, _ = smb_pool.get_local_cache(server_name, rel_path, ip,CACHE_DIR, project_key=project_key)
-    with open(local_file,"r",encoding="utf-8",errors="ignore") as f:
-        return f.read()
+    return smb_service.read_text_file(server_name,rel_path,project_key)

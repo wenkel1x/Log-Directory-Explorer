@@ -3,32 +3,28 @@ from app.utils.smb_pool import smb_pool
 import io
 import os
 import zipfile
-
 def get_local_file(server_name, rel_path, project_key):
     ip = load_ip_map().get(server_name)
     if not ip:
-        raise ValueError("IP not found")
-    return smb_pool.get_local_cache(
-        server_name, rel_path, ip, CACHE_DIR, project_key=project_key
-    )
+        raise ValueError(f"IP not found: {server_name}")
+    return smb_pool.get_local_cache(server_name, rel_path, ip, CACHE_DIR, project_key=project_key)
 
 def create_zip_buffer(files, project_key):
     memory_output = io.BytesIO()
-    ip_map = load_ip_map()
-    with zipfile.ZipFile(memory_output, 'w', zipfile.ZIP_DEFLATED) as zf:
+    with zipfile.ZipFile(memory_output,"w",zipfile.ZIP_DEFLATED) as zf:
         for item in files:
-            srv, rel_path = item.get('server'), item.get('path')
-            ip = ip_map.get(srv)
-            if not ip:
-                continue
+            server_name = item.get("server")
+            rel_path = item.get("path")
             try:
-                local_file, filename = smb_pool.get_local_cache(
-                    srv, rel_path, ip, CACHE_DIR, project_key=project_key
-                )
+                local_file, filename = get_local_file(server_name, rel_path, project_key)
                 if os.path.exists(local_file):
-                    zf.write(local_file, arcname=f"{filename}")
+                    zf.write(local_file, arcname=filename)
             except Exception:
                 continue
-
     memory_output.seek(0)
     return memory_output
+
+def read_text_file(server_name, rel_path, project_key):
+    local_file, _ = get_local_file(server_name, rel_path, project_key)
+    with open(local_file,"r",encoding="utf-8",errors="ignore") as f:
+        return f.read()
