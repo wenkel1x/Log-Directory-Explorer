@@ -163,7 +163,7 @@ $(document).ready(function() {
                     }
                 }
             ],
-            pageLength: 15,
+            pageLength: 25,
             order: [[4, 'desc']],
             drawCallback: function() { updateBatchUI(); }
         });

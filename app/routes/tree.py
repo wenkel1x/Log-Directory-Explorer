@@ -11,19 +11,20 @@ def tree_view():
 def get_tree_base():
     project_key = request.args.get('project_key')
     try:
-        tree_data = tree_service.get_tree_base(project_key)
-        return jsonify(tree_data)
+        result = tree_service.get_tree_base(project_key)
+        return jsonify(result)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
 @tree_bp.route('/api/get_pns')
 def get_pns():
     project_key = request.args.get('project_key')
-    srv = request.args.get('server')
-    shr = request.args.get('share')
+    server_name = request.args.get('server')
+    share_name = request.args.get('share')
+    year = request.args.get('year')
     try:
-        pns_data = tree_service.get_pns(project_key, srv, shr)
-        return jsonify(pns_data)
+        result = tree_service.get_pns(project_key,server_name,share_name,year)
+        return jsonify(result)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -33,8 +34,8 @@ def get_months():
     pn = request.args.get('pn')
     year = request.args.get('year')
     try:
-        months_data = tree_service.get_months(project_key, pn, year)
-        return jsonify(months_data)
+        result = tree_service.get_months(project_key, pn, year)
+        return jsonify(result)
     except Exception:
         return jsonify([])
 
@@ -42,21 +43,25 @@ def get_months():
 def get_month_logs():
     project_key = request.args.get('project_key')
     pn = request.args.get('pn')
-    mon = request.args.get('month')
+    month = request.args.get('month')
     year = request.args.get('year')
     try:
-        logs = tree_service.get_month_logs(project_key, pn, mon, year)
+        logs = tree_service.get_month_logs(project_key,pn,month,year)
         data = []
-        for r in logs:
+        for row in logs:
             data.append({
-                "sn": r["sn"],
-                "pn": r["pn"],
-                "server": r["server"],
-                "path": r["path"],
-                "download_url": url_for('search_bp.download_log', server_name=r["server"], rel_path=r["path"]),
-                "last_time": r["last_time"],
-                "status": r["status"],
-                "stage": r["stage"]
+                "sn": row["sn"],
+                "pn": row["pn"],
+                "server": row["server"],
+                "path": row["path"],
+                "download_url": url_for(
+                    'search_bp.download_log',
+                    server_name=row["server"],
+                    rel_path=row["path"]
+                ),
+                "last_time": row["last_time"],
+                "status": row["status"],
+                "stage": row["stage"]
             })
         return jsonify({"data": data})
     except Exception as e:
@@ -69,7 +74,7 @@ def preview_log():
     rel_path = request.args.get('path')
     try:
         content = tree_service.preview_log(project_key, server_name, rel_path)
-        return Response(content, mimetype='text/plain')
+        return Response(content,mimetype='text/plain')
     except ValueError as e:
         return jsonify({"error": str(e)}), 404
     except Exception as e:
