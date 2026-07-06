@@ -3,6 +3,10 @@ from app.utils.smb_pool import smb_pool
 import io
 import os
 import zipfile
+import logging
+
+logger = logging.getLogger(__name__)
+
 def get_local_file(server_name, rel_path, project_key):
     ip = load_ip_map().get(server_name)
     if not ip:
