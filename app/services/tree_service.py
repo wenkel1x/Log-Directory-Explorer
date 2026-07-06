@@ -3,31 +3,11 @@ import calendar
 import logging
 from app.utils.db_selector import get_tenant_engine
 from app.services import memory_cache
-from datetime import datetime
-from app.services.search_service import get_years
+from app.services.metadata_service import safe_year
 from app.services import smb_service
+from app.constants import MAX_MONTH_LOGS
 
 logger = logging.getLogger(__name__)
-
-def get_latest_year(project_key):
-    years = get_years(project_key)
-    if years:
-        return int(years[0])
-    return datetime.now().year
-
-
-def _safe_year(project_key, year):
-    if not year:
-        return get_latest_year(project_key)
-    if not str(year).isdigit():
-        raise ValueError("Invalid year")
-    year = int(year)
-    if year < 2015:
-        raise ValueError("Invalid year")
-    if year > datetime.now().year + 15:
-        raise ValueError("Invalid year")
-    return year
-
 
 def get_tree_base(project_key):
     if project_key in memory_cache.tree_cache:
@@ -57,14 +37,14 @@ def get_tree_base(project_key):
 
 def get_pns(project_key, server_name, share_name, year):
     engine = get_tenant_engine(project_key)
-    safe_year = _safe_year(project_key,year)
-    logger.debug(f"Loading PN [{server_name}] [{share_name}] [{safe_year}]")
+    safe_year_value = safe_year(project_key,year)
+    logger.debug(f"Loading PN [{server_name}] [{share_name}] [{safe_year_value}]")
     sql = text(f"""
         SELECT
             t.pn,
             (
                 SELECT 1
-                FROM log_index_{safe_year} l
+                FROM log_index_{safe_year_value} l
                 WHERE l.pn = t.pn
                 AND l.server_name = :server_name
                 AND l.share_name = :share_name
@@ -87,13 +67,13 @@ def get_pns(project_key, server_name, share_name, year):
     ]
 
 def get_months(project_key, pn, year):
-    safe_year = _safe_year(project_key,year)
+    safe_year_value = safe_year(project_key,year)
     engine = get_tenant_engine(project_key)
-    logger.debug(f"Loading Months [{pn}] [{safe_year}]")
+    logger.debug(f"Loading Months [{pn}] [{safe_year_value}]")
     sql = text(f"""
         SELECT DISTINCT
             MONTH(log_time) AS mon
-        FROM log_index_{safe_year}
+        FROM log_index_{safe_year_value}
         WHERE pn = :pn
         ORDER BY mon DESC
     """)
@@ -108,11 +88,11 @@ def get_months(project_key, pn, year):
     ]
 
 def get_month_logs(project_key,pn,month,year):
-    safe_year = _safe_year(project_key,year)
+    safe_year_value = safe_year(project_key,year)
     month = int(month)
-    start_dt = f"{safe_year}-{month:02d}-01 00:00:00"
+    start_dt = f"{safe_year_value}-{month:02d}-01 00:00:00"
     engine = get_tenant_engine(project_key)
-    logger.debug(f"Loading Logs [{pn}] [{safe_year}-{month}]")
+    logger.debug(f"Loading Logs [{pn}] [{safe_year_value}-{month}]")
     sql = text(f"""
         SELECT
             sn,
@@ -122,7 +102,7 @@ def get_month_logs(project_key,pn,month,year):
             log_time,
             status,
             stage
-        FROM log_index_{safe_year}
+        FROM log_index_{safe_year_value}
         WHERE pn = :pn
         AND log_time >= :start_dt
         AND log_time < DATE_ADD(
@@ -130,7 +110,7 @@ def get_month_logs(project_key,pn,month,year):
             INTERVAL 1 MONTH
         )
         ORDER BY log_time DESC
-        LIMIT 2000
+        LIMIT {MAX_MONTH_LOGS}
     """)
     with engine.connect() as conn:
         rows = conn.execute(sql,{"pn": pn, "start_dt": start_dt}).fetchall()

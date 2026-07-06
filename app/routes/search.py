@@ -1,6 +1,7 @@
 from flask import Blueprint, request, jsonify, render_template, send_file
 from app.services import search_service
 from app.services import smb_service
+from app.services import metadata_service
 from datetime import datetime
 import app.utils.utils as utils
 
@@ -15,7 +16,7 @@ def index():
 def get_years():
     project_key = request.args.get('project_key')
     try:
-        years = search_service.get_years(project_key)
+        years = metadata_service.get_years(project_key)
         return jsonify({"status": "success", "years": years})
     except Exception:
         return jsonify({"status": "success", "years": [utils.get_target_year()]})
@@ -24,7 +25,7 @@ def get_years():
 def get_servers():
     project_key = request.args.get('project_key')
     try:
-        servers = search_service.get_servers(project_key)
+        servers = metadata_service.get_servers(project_key)
         return jsonify({"status": "success", "servers": servers})
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)})

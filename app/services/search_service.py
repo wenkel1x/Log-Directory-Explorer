@@ -1,47 +1,8 @@
 from sqlalchemy import text
 from app.utils.db_selector import get_tenant_engine
-from app.utils.utils import get_target_year
-from app.services import memory_cache
 import logging
 
 logger = logging.getLogger(__name__)
-def get_years(project_key):
-    if project_key in memory_cache.years_cache:
-        logger.debug(f"Years Cache Hit [{project_key}]")
-        return memory_cache.years_cache[project_key]
-    
-    logger.debug(f"Years Cache Miss [{project_key}]")
-    engine = get_tenant_engine(project_key)
-    with engine.connect() as conn:
-        result = conn.execute(
-            text("SHOW TABLES LIKE 'log_index_2%'")
-        ).fetchall()
-    years = []
-    for row in result:
-        table_name = row[0]
-        if table_name == "log_index_template": continue
-        parts = table_name.split('_')
-        if len(parts) >= 3 and parts[-1].isdigit():
-            years.append(parts[-1])
-    years = sorted(set(years), reverse=True)
-    result_years = years or [get_target_year()]
-    memory_cache.years_cache[project_key] = result_years
-    return result_years
-
-def get_servers(project_key):
-    if project_key in memory_cache.servers_cache:
-        return memory_cache.servers_cache[project_key]
-    engine = get_tenant_engine(project_key)
-    sql = text("""
-        SELECT DISTINCT server_name
-        FROM log_tree_data
-        ORDER BY server_name
-    """)
-    with engine.connect() as conn:
-        rows = conn.execute(sql).fetchall()
-    servers = [r[0] for r in rows if r[0]]
-    memory_cache.servers_cache[project_key] = servers
-    return servers
 
 def search_logs(form):
     project_key = form.get('project_key')

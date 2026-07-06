@@ -4,12 +4,11 @@ import time
 from datetime import datetime
 from flask import request
 from dotenv import load_dotenv
+from app.constants import MAX_CACHE_BYTES
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 IP_MAP_PATH = os.path.join(APP_DIR,'ip_map.json')
 CACHE_DIR = os.path.join(os.path.dirname(os.path.dirname(APP_DIR)), 'static','cache')
-MAX_CACHE_GB = 1.5
-MAX_CACHE_BYTES = MAX_CACHE_GB * 1024 * 1024 * 1024
 
 
 class SmartIpMap(dict):
