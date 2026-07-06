@@ -3,7 +3,7 @@ import logging
 import threading
 from smbclient import register_session, open_file, delete_session
 from smbprotocol.exceptions import SMBException
-from app.utils.utils import get_env_variable
+from app.utils.utils import get_env_variable, clean_cache
 
 SMB_CREDENTIALS = {
     "log_system": {
@@ -68,7 +68,8 @@ class SMBSessionPool:
         if not os.path.exists(local_file):
             win_style_path = clean_rel_path.replace('/', '\\')
             smb_remote_path = f"\\\\{ip}\\{win_style_path}"
-
+            
+            clean_cache()
             content_bytes = self.read_file(ip, smb_remote_path, project_key)
             with open(local_file, mode="wb") as local_f:
                 local_f.write(content_bytes)

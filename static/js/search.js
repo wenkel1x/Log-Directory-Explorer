@@ -1,15 +1,8 @@
 /**
- * 辅助函数：精准识别并转换文本中的科学计数法数字为十进制
- * @param {string} text - 原始日志文本
- * @returns {string} - 转换后的文本
+ * 科学计数法清洗转换
  */
 function formatLogContent(text) {
     if (!text) return '';
-    // 正则解析
-    // 1. 利用 JS 原生 Number 自带的解析能力转成十进制
-    // 2. 规避 JS 浮点数运算的精度问题 保留10位有效小数
-    // 3. 再次用 parseFloat 去掉末尾无用的 0 例如将 "15.000000" 转为 "15"
-    // 4. 将管道符 '|' 和转换后的新数字拼接回去
     var regex = /\|([+-]?\d+\.\d+[Ee][+-]?\d+)(?=[|{}])/g;
     return text.replace(regex, function(fullMatch, numStr) {
         var num = Number(numStr);
@@ -19,35 +12,10 @@ function formatLogContent(text) {
     });
 }
 
-// ==========================================
-//  预览功能函数
-// ==========================================
-window.openPreview = function(server, path) {
-    const contentArea = $('#previewContent');
-    contentArea.text('Fetching from server RAM...');
-    $('#previewModal').modal('show');
-
-    $.get('/api/preview_log', {
-        server: server,
-        path: path,
-        project_key: CURRENT_PROJECT_KEY
-    }, function(data) {
-        if (data.content) {
-            $('#previewTitle').text("File: " + data.filename);
-            contentArea.text(data.content);
-        } else {
-            contentArea.html(`<div class="p-4 text-danger">Error: ${data.error}</div>`);
-        }
-    }).fail(function() {
-        contentArea.html('<div class="p-4 text-danger">Fetch failed.</div>');
-    });
-};
-
-// ==========================================
-// 2. 页面载入就绪逻辑
-// ==========================================
+// 全局状态管理
+let currentPage = 1;
+let table = null;
 $(document).ready(function() {
-    // 1. 获取 URL 中的参数
     const urlParams = new URLSearchParams(window.location.search);
     const sn = urlParams.get('s_sn');
     const pn = urlParams.get('s_pn');
@@ -55,264 +23,291 @@ $(document).ready(function() {
     if (sn) $('#s_sn').val(sn);
     if (pn) $('#s_pn').val(pn);
 
-    // 2. 异步加载筛选菜单数据
-    const loadYears = $.get('/api/get_years', { project_key: CURRENT_PROJECT_KEY });
-    const loadServers = $.get('/api/get_servers', { project_key: CURRENT_PROJECT_KEY });
+    // 异步载入条件下拉项
+    Promise.all([
+        $.get('/api/get_years', { project_key: CURRENT_PROJECT_KEY }),
+        $.get('/api/get_servers', { project_key: CURRENT_PROJECT_KEY })
+    ]).then(([yearsRes, serversRes]) => {
 
-    Promise.all([loadYears, loadServers]).then(([yearsRes, serversRes]) => {
-        if (yearsRes.status === 'success' && yearsRes.years) {
-            let options = '<option value="">All Years</option>';
-            options += yearsRes.years.map(y => `<option value="${y}">${y} Year</option>`).join('');
-            $('#s_year').html(options);
-        }
-        if (serversRes.status === 'success' && serversRes.servers) {
-            let options = '<option value="">All Servers</option>';
-            options += serversRes.servers.map(s => `<option value="${s}">${s}</option>`).join('');
-            $('#s_machine').html(options);
-        }
+        let yearOpts = '<option value="">All Years</option>';
+        yearOpts += yearsRes.years.map(y => `<option value="${y}">${y}</option>`).join('');
+        $('#s_year').html(yearOpts);
+
+        let srvOpts = '<option value="">All Servers</option>';
+        srvOpts += serversRes.servers.map(s => `<option value="${s}">${s}</option>`).join('');
+        $('#s_machine').html(srvOpts);
+
+        // 初始化表格布局
         initDataTable();
-    }).catch(err => {
-        console.error("Init items failed, fallback to table layout:", err);
-        initDataTable();
+
+        // 统一注入所有事件监听
+        bindSearchEvents();
     });
+});
 
-    // ==========================================
-    // 3. DataTable 初始化核心体
-    // ==========================================
-    function initDataTable() {
-        const table = $('#logTable').DataTable({
-            processing: true,
-            serverSide: true,
-            searching: false,
-            ajax: {
-                url: '/api/logs_server_side',
-                type: 'POST',
-                data: function(d) {
-                    d.s_year = $('#s_year').val();
-                    d.s_machine = $.trim($('#s_machine').val());
-                    d.s_pn = $.trim($('#s_pn').val());
-                    d.s_status = $('#s_status').val();
-                    d.s_stage = $.trim($('#s_stage').val());
-                    d.project_key = CURRENT_PROJECT_KEY;
+// 重置页码状态
+function resetCursor() {
+    currentPage = 1;
+}
 
-                    // 清洗SN
-                    let rawSn = $('#s_sn').val();
-                    if (rawSn) {
-                        d.s_sn = rawSn
-                            .replace(/[\s,，;；\n\r\t]+/g, ',')
-                            .replace(/^,|,$/g, '');
-                    } else {
-                        d.s_sn = '';
-                    }
-                },
-                // 前端批量未匹配 SN 通知提示
-                dataSrc: function(json) {
-                    let alerts = [];
-                    if (json.message) {
-                        alerts.push(json.message);
-                    }
-                    if (json.missing_sns && json.missing_sns.length > 0) {
-                        console.warn("Missing SN:", json.missing_sns);
-                        let preview = json.missing_sns.slice(0, 10).join('\n');
-                        let more = json.missing_sns.length > 10
-                            ? `\n... (${json.missing_sns.length - 10} more)`
-                            : '';
-                        alerts.push(
-                            `Missing SN(s):\n\n${preview}${more}`
-                        );
-                    }
-                    if ((!json.data || json.data.length === 0) && alerts.length === 0) {
-                        alerts.push("No data found");
-                    }
-                    if (alerts.length > 0) {
-                        alert("⚠ " + alerts.join("\n\n"));
-                    }
-                    return json.data;
+// 初始化 DataTable 配置
+function initDataTable() {
+    table = $('#logTable').DataTable({
+        processing: true,
+        serverSide: true,
+        searching: false,
+        ordering: false,
+
+        ajax: function(data, callback) {
+            let page = Math.floor(data.start / data.length) + 1;
+            currentPage = page;
+
+            let cleanSn = $('#s_sn').val()
+                ? $('#s_sn').val().replace(/[\s,，;；\n\r\t]+/g, ',').replace(/^,|,$/g, '')
+                : '';
+
+            // 向后端发送标准分页请求
+            $.post('/api/logs_hybrid', {
+                project_key: CURRENT_PROJECT_KEY,
+                start: data.start,
+                length: data.length,
+                draw: data.draw, // 将 DataTables 流水号传给后端
+                s_year: $('#s_year').val(),
+                s_machine: $('#s_machine').val(),
+                s_pn: $('#s_pn').val(),
+                s_status: $('#s_status').val(),
+                s_stage: $('#s_stage').val(),
+                s_sn: cleanSn
+            }, function(res) {
+                // 安全兜底防御检查
+                let safeData = (res && res.data) ? res.data : [];
+                let safeTotal = (res && res.recordsTotal) ? res.recordsTotal : 0;
+                // 若后端返回异常导致缺少 draw，用请求时的流水号对齐，阻断死循环刷新
+                let safeDraw = (res && res.draw) ? res.draw : data.draw;
+
+                if (res && res.mode === "batch" && safeData.length === 0) {
+                     alert("❌ No records found for all SNs.");
                 }
-            },
-            columns: [
-                {
-                    data: null,
-                    orderable: false,
-                    className: 'text-center',
-                    render: function(data, type, row) {
-                        return `<input type="checkbox" class="form-check-input row-checkbox" data-server="${row.server}" data-path="${row.path}">`;
+
+                if (res && res.mode === "batch" && res.missing_sns && res.missing_sns.length > 0) {
+                    let preview = res.missing_sns.slice(0, 10).join('\n');
+                    let msg = "⚠ Some SN(s) not found:\n\n" + preview;
+                    if (res.missing_sns.length > 10) {
+                        msg += `\n\n... (${res.missing_sns.length - 10} more)`;
                     }
-                },
-                { data: 'log_time' },
-                { data: 'server' },
-                { data: 'pn' },
-                { data: 'sn' },
-                { data: 'stage' },
-                {
-                    data: 'status',
-                    render: function(data) {
-                        let cls = data === 'PASS' ? 'success' : 'danger';
-                        return `<span class="badge bg-${cls} small">${data}</span>`;
-                    }
-                },
-                {
-                    data: null,
-                    orderable: false,
-                    render: function(data, type, row) {
-                        return `
-                            <div class="btn-group">
-                                <button type="button" class="btn btn-sm btn-outline-primary py-0" onclick="openPreview('${row.server}', '${row.path}')"><i class="bi bi-eye"></i> View</button>
-                                <a href="/api/download/${row.server}/${row.path}?project_key=${CURRENT_PROJECT_KEY}" class="btn btn-sm btn-outline-success py-0"><i class="bi bi-download"></i></a>
-                            </div>
-                        `;
-                    }
+                    alert(msg);
                 }
-            ],
-            pageLength: 25,
-            lengthMenu: [10, 25, 50, 100],
-            order: [[1, 'desc']],
-            drawCallback: function() {
-                $('#check_all').prop('checked', false);
-                toggleBatchButton();
-                const btn = $('#btn_search');
-                btn.prop('disabled', false).text('Apply');
-                $('#logTable').css('opacity', '1');
-            }
-        });
 
-        setTimeout(() => {
-            $(".dataTables_length select").addClass("form-select form-select-sm d-inline-block w-auto ms-1 me-1");
-        }, 50);
-
-        $('body').off('change', '#check_all').on('change', '#check_all', function() {
-            $('.row-checkbox').prop('checked', this.checked);
-            toggleBatchButton();
-        });
-
-        $('#logTable tbody').off('change', '.row-checkbox').on('change', '.row-checkbox', function() {
-            const allChecked = $('.row-checkbox').length === $('.row-checkbox:checked').length;
-            $('#check_all').prop('checked', allChecked);
-            toggleBatchButton();
-        });
-
-        function toggleBatchButton() {
-            const checkedCount = $('.row-checkbox:checked').length;
-            if (checkedCount > 0) {
-                $('#selected_count').text(checkedCount);
-                $('#btn_batch_download').show();
-            } else {
-                $('#btn_batch_download').hide();
-            }
-        }
-
-        // ==========================================
-        // 搜索过滤控制逻辑
-        // ==========================================
-        function triggerSearch() {
-            const btn = $('#btn_search');
-            // 如果已经在搜索中，防止重复点击
-            if (btn.prop('disabled')) return;
-            // 1. 把按钮变成 Loading 状态
-            btn.prop('disabled', true)
-               .html(`<span class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span> Searching...`);
-            // 2. 让表格本身变半透明，暗示数据正在刷新
-            $('#logTable').css('opacity', '0.5');
-            // 3. 让 DataTable 重新抓取数据
-            table.draw();
-        }
-        $('#btn_search').off('click').on('click', triggerSearch);
-        $('#btn_reset').off('click').on('click', () => {
-            $('#searchForm')[0].reset();
-            table.draw();
-        });
-
-        $('#searchForm').find('input, textarea').off('keydown').on('keydown', function(e) {
-            if (e.which === 13 && !e.shiftKey) {
-                e.preventDefault();
-                triggerSearch();
-            }
-        });
-        $('#searchForm').find('select').off('change').on('change', triggerSearch);
-
-        // --- 预览逻辑 (Modal) ---
-        window.openPreview = function(server, path) {
-            $('#previewContent').text('Loading from Memory...');
-            $('#previewModal').modal('show');
-
-            //预览日志接口：追加隔离令牌
-            $.get('/api/preview_log', { server: server, path: path, project_key: CURRENT_PROJECT_KEY }, function(data) {
-                if (data.content) {
-                    $('#previewTitle').text("Preview: " + data.filename);
-                    var finalContent = formatLogContent(data.content);
-                    //$('#previewContent').text(finalContent);
-                    $('#previewContent').text(data.content);
-                } else {
-                    $('#previewContent').text("Error: " + (data.error || "Failed to load log content."));
-                }
-            });
-        };
-
-        window.saveLogFromMemory = function() {
-            if (document.activeElement) document.activeElement.blur();
-            const text = $('#previewContent').text();
-            if (!text || text.startsWith('Loading')) return;
-
-            const title = $('#previewTitle').text().replace("Preview: ", "").trim();
-            const filename = title || 'log_export.log';
-            const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
-            const url = window.URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = filename;
-            document.body.appendChild(a);
-            a.click();
-            setTimeout(() => {
-                document.body.removeChild(a);
-                window.URL.revokeObjectURL(url);
-            }, 200);
-        };
-
-        // ==========================================
-        // 批量打包下载
-        // ==========================================
-        $('#btn_batch_download').off('click').on('click', function() {
-            const btn = $(this);
-            let files = [];
-            $('.row-checkbox:checked').each(function() {
-                files.push({
-                    server: $(this).data('server'),
-                    path: $(this).data('path')
+                // 回调给 DataTables，它会自动计算并渲染“下一页”和页码按钮
+                callback({
+                    draw: safeDraw,
+                    data: safeData,
+                    recordsTotal: safeTotal,
+                    recordsFiltered: safeTotal
+                });
+            }).fail(function(xhr, textStatus, errorThrown) {
+                console.error("请求日志接口失败:", textStatus, errorThrown);
+                // 接口故障时立刻传空，不让前端卡在 Loading 状态
+                callback({
+                    draw: data.draw,
+                    data: [],
+                    recordsTotal: 0,
+                    recordsFiltered: 0
                 });
             });
+        },
 
-            if(files.length === 0) return;
-            btn.prop('disabled', true).html(`<span class="spinner-border spinner-border-sm"></span> Zipping...`);
+        columns: [
+            {
+                data: null,
+                className: 'text-center',
+                render: row => `<input type="checkbox" class="form-check-input row-checkbox border-secondary" data-server="${row.server}" data-path="${row.path}" style="cursor: pointer;">`
+            },
+            { data: 'log_time' },
+            { data: 'server' },
+            { data: 'pn' },
+            { data: 'sn' },
+            { data: 'stage' },
+            {
+                data: 'status',
+                render: d => `<span class="badge bg-${d === 'PASS' ? 'success' : 'danger'}">${d}</span>`
+            },
+            {
+                data: null,
+                render: row => `
+                    <div class="btn-group btn-group-sm">
+                        <button type="button" class="btn btn-outline-primary py-0" onclick="openPreview('${row.server}', '${row.path}')">View</button>
+                        <a href="/api/download/${row.server}/${row.path}?project_key=${CURRENT_PROJECT_KEY}" class="btn btn-outline-success py-0">
+                            <i class="bi bi-download"></i>
+                        </a>
+                    </div>
+                `
+            }
+        ],
+        pageLength: 25,
+        lengthMenu: [25, 50, 100, 200],
+        dom: '<"top"l>rt<"bottom"ip><"clear">'
+    });
 
-            fetch('/api/batch_download', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    project_key: CURRENT_PROJECT_KEY,
-                    files: files
-                })
-            })
-            .then(response => {
-                if (!response.ok) throw new Error('Network file pack response failed');
-                return response.blob();
-            })
-            .then(blob => {
-                const url = window.URL.createObjectURL(blob);
-                const a = document.createElement('a');
-                const timeStr = new Date().toISOString().slice(0,16).replace(/[-T:]/g,"");
-                a.href = url;
-                a.download = `batch_logs_${timeStr}.zip`;
-                document.body.appendChild(a);
-                a.click();
-                window.URL.revokeObjectURL(url);
-                document.body.removeChild(a);
-            })
-            .catch(err => {
-                alert("Batch download failed: " + err.message);
-            })
-            .finally(() => {
-                btn.prop('disabled', false).html(`<i class="bi bi-file-earmark-zip"></i> Batch Download (<span id="selected_count">${$('.row-checkbox:checked').length}</span>)`);
+    // 监听表格重绘：翻页或重置时自动清空表头的全选框并重置按钮状态
+    table.on('draw', function() {
+        $('#check_all').prop('checked', false);
+        updateSelectedCount();
+    });
+}
+
+// 控制批量打包下载按钮根据勾选数量的显隐与计数
+function updateSelectedCount() {
+    const count = $('.row-checkbox:checked').length;
+    $('#selected_count').text(count);
+
+    if (count > 0) {
+        $('#btn_batch_download').fadeIn(200);
+    } else {
+        $('#btn_batch_download').fadeOut(200);
+    }
+}
+
+// ==========================================
+// 2. 核心功能与事件绑定函数
+// ==========================================
+function bindSearchEvents() {
+    // 搜索按钮
+    $('#btn_search').off('click').on('click', function() {
+        resetCursor();
+        table.page(0).draw(false);
+    });
+
+    // 重置按钮
+    $('#btn_reset').off('click').on('click', function() {
+        $('#searchForm')[0].reset();
+        resetCursor();
+        table.page(0).draw(false);
+    });
+
+    // 监控 SN 框清空事件
+    $('#s_sn').on('input', function() {
+        if (!this.value.trim()) resetCursor();
+    });
+
+    // 下拉选框变动联动自动搜索
+    $('#searchForm').find('select').off('change').on('change', function() {
+        $('#btn_search').click();
+    });
+    
+    // 回车键快捷搜索
+    $('#searchForm').find('input, textarea').off('keydown').on('keydown', function(e) {
+        if (e.which === 13 && !e.shiftKey) {
+            e.preventDefault();
+            $('#btn_search').click();
+        }
+    });
+
+    // 表头“全选 / 取消全选”事件处理
+    $(document).off('change', '#check_all').on('change', '#check_all', function() {
+        $('.row-checkbox').prop('checked', this.checked);
+        updateSelectedCount();
+    });
+
+    // 行内单选框状态变化联动
+    $(document).off('change', '.row-checkbox').on('change', '.row-checkbox', function() {
+        if (!this.checked) {
+            $('#check_all').prop('checked', false);
+        } else {
+            if ($('.row-checkbox:not(:checked)').length === 0) {
+                $('#check_all').prop('checked', true);
+            }
+        }
+        updateSelectedCount();
+    });
+
+    // 批量打包下载功能
+    $('#btn_batch_download').off('click').on('click', function() {
+        const btn = $(this);
+        let files = [];
+
+        $('.row-checkbox:checked').each(function() {
+            files.push({
+                server: $(this).data('server'),
+                path: $(this).data('path')
             });
         });
+
+        if (files.length === 0) return;
+
+        btn.prop('disabled', true).html(`<span class="spinner-border spinner-border-sm"></span> Zipping...`);
+
+        fetch('/api/batch_download', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                project_key: CURRENT_PROJECT_KEY,
+                files: files
+            })
+        })
+        .then(response => {
+            if (!response.ok) throw new Error('Network file pack response failed');
+            return response.blob();
+        })
+        .then(blob => {
+            const url = window.URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            const timeStr = new Date().toISOString().slice(0,16).replace(/[-T:]/g,"");
+            a.href = url;
+            a.download = `batch_logs_${timeStr}.zip`;
+            document.body.appendChild(a);
+            a.click();
+            window.URL.revokeObjectURL(url);
+            document.body.removeChild(a);
+        })
+        .catch(err => {
+            alert("Batch download failed: " + err.message);
+        })
+        .finally(() => {
+            btn.prop('disabled', false).html(
+                `<i class="bi bi-file-earmark-zip"></i> Batch Download (<span id="selected_count">${$('.row-checkbox:checked').length}</span>)`
+            );
+        });
+    });
+}
+
+// 日志预览展示
+function openPreview(server, path) {
+    $('#previewModal').modal('show');
+    if (path) {
+        currentPreviewFilename = path.split('/').pop();
+    } else {
+        currentPreviewFilename = 'log_export.log';
     }
-});
+    let loadingTimer = setTimeout(() => {
+        $('#previewContent').text("Loading...");
+    }, 100);
+    $.get('/api/preview_log', {
+        server, path,
+        project_key: CURRENT_PROJECT_KEY
+    }, function(text) {
+        clearTimeout(loadingTimer);
+        $('#previewContent')[0].textContent = formatLogContent(text) || "Error";
+    });
+}
+// ==========================================
+// 内存日志保存方法（直接挂载到全局 window）
+// ==========================================
+window.saveLogFromMemory = function() {
+    if (document.activeElement) document.activeElement.blur();
+    const text = $('#previewContent').text();
+    if (!text || text.startsWith('Loading')) return;
+    const filename = currentPreviewFilename || 'log_export.log';
+
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+        document.body.removeChild(a);
+        window.URL.revokeObjectURL(url);
+    }, 200);
+};

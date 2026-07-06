@@ -163,7 +163,7 @@ $(document).ready(function() {
                     }
                 }
             ],
-            pageLength: 15,
+            pageLength: 25,
             order: [[4, 'desc']],
             drawCallback: function() { updateBatchUI(); }
         });
@@ -174,16 +174,22 @@ $(document).ready(function() {
     // --- 预览逻辑 (Modal) ---
     window.openPreview = function(server, path) {
         $('#previewContent').text('Loading from Memory...');
+        if (path) {
+            currentPreviewFilename = path.split('/').pop();
+        } else {
+            currentPreviewFilename = 'log_export.log';
+        }
         $('#previewModal').modal('show');
-
-        //预览日志接口：追加隔离令牌
-        $.get('/api/preview_log', { server: server, path: path, project_key: CURRENT_PROJECT_KEY }, function(data) {
-            if (data.content) {
-                $('#previewTitle').text("Preview: " + data.filename);
-                $('#previewContent').text(data.content);
-            } else {
-                $('#previewContent').text("Error: " + (data.error || "Failed to load log content."));
-            }
+        let loadingTimer = setTimeout(() => {
+            $('#previewContent').text("Loading...");
+        }, 100);
+        $.get('/api/preview_log', {
+            server: server,
+            path: path,
+            project_key: CURRENT_PROJECT_KEY
+        },function(text) {
+        clearTimeout(loadingTimer);
+        $('#previewContent')[0].textContent = text || "Error";
         });
     };
 
@@ -192,8 +198,7 @@ $(document).ready(function() {
         const text = $('#previewContent').text();
         if (!text || text.startsWith('Loading')) return;
 
-        const title = $('#previewTitle').text().replace("Preview: ", "").trim();
-        const filename = title || 'log_export.log';
+        const filename = currentPreviewFilename || 'log_export.log';
         const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
         const url = window.URL.createObjectURL(blob);
         const a = document.createElement('a');
