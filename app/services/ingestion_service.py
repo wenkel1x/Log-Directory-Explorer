@@ -30,8 +30,11 @@ def process_batch_insert(data):
     for item in items_list:
         log_time = item.get('log_time', '')
         year = extract_year(log_time)
-        t_name = f"log_index_{year}"
+        if year == "0000":
+            logger.warning(f"[{actual_bind_key}] Skip invalid log_time: {log_time}")
+            continue
 
+        t_name = f"log_index_{year}"
         cache_key = f"{actual_bind_key}:{t_name}"
         # 使用函数式查询缓存
         if not is_table_cached(cache_key):
