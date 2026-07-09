@@ -9,7 +9,13 @@ import threading
 
 cache_lock = threading.Lock()
 logger = logging.getLogger(__name__)
-
+CHUNK_SIZE = 100
+retryable_errors = (
+    "1213",   # Deadlock
+    "1205",   # Lock wait timeout
+    "2013",   # Lost connection to MySQL
+    "2006",   # MySQL server has gone away
+)
 def process_batch_insert(data):
     items_list = data.get('items', [])
     scan_id = data.get('scan_id', 0)
@@ -66,6 +72,7 @@ def process_batch_insert(data):
         try:
             with db_engine.begin() as conn:
                 for t_name, group in table_groups.items():
+                    logger.debug(f"[{actual_bind_key}] {t_name} records={len(group)}")
                     try:
                         validate_table_name(t_name)
                     except ValueError as e:
@@ -79,8 +86,10 @@ def process_batch_insert(data):
                         ON DUPLICATE KEY UPDATE
                         status=VALUES(status), stage=VALUES(stage), log_time=VALUES(log_time), last_scan_id=VALUES(last_scan_id)
                     """)
-                    conn.execute(sql, group)
-
+                    #conn.execute(sql, group)
+                    for i in range(0,len(group),CHUNK_SIZE):
+                        chunk = group[i:i + CHUNK_SIZE]
+                        conn.execute(sql,chunk)
                 if tree_updates:
                     path_params = [{"sn": k[0], "sh": k[1], "pn": k[2], "yr": v} for k, v in tree_updates.items()]
                     conn.execute(text("""
@@ -92,9 +101,10 @@ def process_batch_insert(data):
             logger.debug(f"[{time.strftime('%H:%M:%S')}] [{actual_bind_key}] Successfully inserted {len(items_list)} items.")
             return
         except Exception as e:
-            if ("1213" in str(e) or "1205" in str(e)) and attempt < 2:
-                logger.warning(f"[*] [{actual_bind_key}] Deadlock detected, retrying (attempt {attempt + 1}/3)...")
+            error_text = str(e)
+            if any(code in error_text for code in retryable_errors)and attempt < MAX_TASK_RETRIES - 1:
+                logger.warning(f"[{actual_bind_key}] Retryable DB error (attempt {attempt + 1}/ {MAX_TASK_RETRIES}): {e}")
                 time.sleep(0.5 * (attempt + 1))
                 continue
-            logger.error(f"DB Error on [{actual_bind_key}]: {e}", exc_info=True)
-            raise e
+            logger.error(f"DB Error on [{actual_bind_key}]: {e}",exc_info=True)
+            raise
