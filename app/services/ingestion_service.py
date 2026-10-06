@@ -9,7 +9,7 @@ import threading
 
 cache_lock = threading.Lock()
 logger = logging.getLogger(__name__)
-CHUNK_SIZE = 100
+CHUNK_SIZE = 500
 retryable_errors = (
     "1213",   # Deadlock
     "1205",   # Lock wait timeout
@@ -34,6 +34,8 @@ def process_batch_insert(data):
     tree_updates = {}
 
     for item in items_list:
+        item.setdefault("fixture_id", None)
+        item.setdefault("error_code", None)
         log_time = item.get('log_time', '')
         year = extract_year(log_time)
         if year == "0000":
@@ -81,10 +83,12 @@ def process_batch_insert(data):
 
                     sql = text(f"""
                         INSERT INTO `{t_name}`
-                        (server_name, file_name, log_time, pn, sn, status, stage, relative_path, share_name, last_scan_id)
-                        VALUES (:server_name, :file_name, :log_time, :pn, :sn, :status, :stage, :relative_path, :share_name, :last_scan_id)
+                        (server_name, file_name, log_time, pn, sn, fixture_id, error_code, status, stage, relative_path, share_name, last_scan_id)
+                        VALUES (:server_name, :file_name, :log_time, :pn, :sn, :fixture_id, :error_code, :status, :stage, :relative_path, :share_name, :last_scan_id)
                         ON DUPLICATE KEY UPDATE
-                        status=VALUES(status), stage=VALUES(stage), log_time=VALUES(log_time), last_scan_id=VALUES(last_scan_id)
+                        fixture_id = IFNULL(VALUES(fixture_id), fixture_id), 
+                        error_code = IFNULL(VALUES(error_code), error_code),
+                        status=VALUES(status), stage=VALUES(stage), last_scan_id=VALUES(last_scan_id)
                     """)
                     #conn.execute(sql, group)
                     for i in range(0,len(group),CHUNK_SIZE):

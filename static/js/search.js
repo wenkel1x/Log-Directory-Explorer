@@ -85,19 +85,19 @@ function initDataTable() {
                 // 若后端返回异常导致缺少 draw，用请求时的流水号对齐，阻断死循环刷新
                 let safeDraw = (res && res.draw) ? res.draw : data.draw;
 
-                if (res && res.mode === "batch" && safeData.length === 0) {
-                     alert("❌ No records found for all SNs.");
-                }
+                // if (res && res.mode === "batch" && safeData.length === 0) {
+                //      alert("❌ No records found for all SNs.");
+                // }
 
                 if (res && res.mode === "batch" && res.missing_sns && res.missing_sns.length > 0) {
-                    let preview = res.missing_sns.slice(0, 10).join('\n');
-                    let msg = "⚠ Some SN(s) not found:\n\n" + preview;
-                    if (res.missing_sns.length > 10) {
-                        msg += `\n\n... (${res.missing_sns.length - 10} more)`;
-                    }
-                    alert(msg);
+                    showMissingSnModal(res.missing_sns);
+                    //let preview = res.missing_sns.slice(0, 10).join('\n');
+                    //let msg = "⚠ Some SN(s) not found:\n\n" + preview;
+                    //if (res.missing_sns.length > 10) {
+                    //    msg += `\n\n... (${res.missing_sns.length - 10} more)`;
+                    //}
+                    //alert(msg);
                 }
-
                 // 回调给 DataTables，它会自动计算并渲染“下一页”和页码按钮
                 callback({
                     draw: safeDraw,
@@ -269,6 +269,18 @@ function bindSearchEvents() {
             );
         });
     });
+    
+    //SN缺失弹窗提示
+    $(document).off('click', '#copyMissingSn').on('click', '#copyMissingSn', function () {
+        const textarea = document.getElementById('missingSnContent');
+        textarea.select();
+        textarea.setSelectionRange(0, 999999);
+        document.execCommand('copy');
+        $(this).html('<i class="bi bi-check-lg"></i> Copied');
+            setTimeout(() => {
+                $(this).html('<i class="bi bi-clipboard"></i> Copy All');
+            }, 1500);
+    });
 }
 
 // 日志预览展示
@@ -311,3 +323,15 @@ window.saveLogFromMemory = function() {
         window.URL.revokeObjectURL(url);
     }, 200);
 };
+
+function showMissingSnModal(snList) {
+    $('#missingSnContent').val(
+        snList.join('\n')
+    );
+    $('#missingSnCount').text(
+        `Total Not Found: ${snList.length}`
+    );
+    new bootstrap.Modal(
+        document.getElementById('missingSnModal')
+    ).show();
+}

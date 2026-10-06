@@ -17,7 +17,6 @@ import (
 	"sync/atomic"
 	"time"
 	"unsafe"
-
 	"golang.org/x/sys/unix"
 )
 
@@ -71,6 +70,7 @@ func getHostname() string {
 
 const (
 	TargetCUrl    = "http://10.94.99.153/svc/upload_batch"
+	ReportIPUrl = "http://10.94.99.153/svc/report_ip"
 	MaxBatchSize  = 1000
 	FlushInterval = 2 * time.Second
 	MaxQueueSize  = 10000
@@ -86,6 +86,7 @@ type LogItem struct {
 	FileName     string `json:"file_name"`
 	PN           string `json:"pn"`
 	SN           string `json:"sn"`
+	FixtureID    string `json:"fixture_id"`
 	LogTime      string `json:"log_time"`
 	Status       string `json:"status"`
 	Stage        string `json:"stage"`
@@ -96,6 +97,12 @@ type LogItem struct {
 type UploadPayload struct {
 	ProjectKey string    `json:"project_key"`
 	Items      []LogItem `json:"items"`
+}
+
+type IPReportPayload struct {
+	ProjectKey string `json:"project_key"`
+	ServerName string `json:"server_name"`
+	IP         string `json:"ip"`
 }
 
 type Config struct {
@@ -133,7 +140,7 @@ var reStemSplit = regexp.MustCompile(`[_.-]`)
 
 // 用于降级解析首行时间的全局正则（适配 2026-06-01 19:35:00 或 2026/06/01 19:35:00）
 var reLogTimeExtract = regexp.MustCompile(`\d{4}[-/]\d{2}[-/]\d{2}\s+\d{2}:\d{2}:\d{2}`)
-
+var reFixtureID = regexp.MustCompile(`(?i)FixtureID\s*=\s*([A-Za-z0-9_-]+)`)
 // 动态配置存储
 var (
 	globalConfig      Config
@@ -170,6 +177,8 @@ func initialize() {
 	DEBUG_SHOW_FILES = *argDebug
 	rootName = filepath.Base(strings.TrimRight(*argDir, "/\\"))
 	loadConfig()
+	reportIP()
+	go startIPReporter()
 	go startWorkers()
 	go printStats()
 }
@@ -356,6 +365,22 @@ func runWorker(id int) {
 		}
 	}
 }
+//FixtureID
+func extractFixtureID(path string) string {
+	file, err := os.Open(path)
+	if err != nil {return ""}
+	defer file.Close()
+	scanner := bufio.NewScanner(file)
+	buf := make([]byte, 0, 256*1024)
+	scanner.Buffer(buf, 1024*1024)
+	for i := 0; i < 10 && scanner.Scan(); i++ {
+		line := strings.TrimSpace(scanner.Text())
+		if m := reFixtureID.FindStringSubmatch(line); len(m) > 1 {
+			return m[1]
+		}
+	}
+	return ""
+}
 
 // ===== 路径匹配 =====
 func parsePath(path string) *LogItem {
@@ -506,7 +531,15 @@ LoopPatterns:
 			break
 		}
 	}
-
+	// 10. FixtureID检查
+	fixtureID := extractFixtureID(path)
+	// 前5行找不到FixtureID，认为不是有效测试Log
+	if fixtureID == "" {
+		if DEBUG {
+			debugLog("[SKIP NO FIXTURE] %s", path)
+		}
+		return nil
+	}
 	atomic.AddInt64(&totalParsed, 1)
 
 	return &LogItem{
@@ -514,6 +547,7 @@ LoopPatterns:
 		FileName:     fileName,
 		PN:           pn,
 		SN:           sn,
+		FixtureID: 	  fixtureID,
 		LogTime:      logTime,
 		Status:       status,
 		Stage:        stage,
@@ -584,6 +618,38 @@ func sendWithRetry(items []LogItem) bool {
 
 	atomic.AddInt64(&totalDropped, int64(len(items)))
 	return false
+}
+
+func reportIP() {
+	payload := IPReportPayload{
+		ProjectKey: *argProjectKey,
+		ServerName: *argName,
+		IP:         "",
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	resp, err := client.Post(
+		ReportIPUrl,
+		"application/json",
+		bytes.NewBuffer(data),
+	)
+	if err != nil {
+		fmt.Printf("[WARN] IP report failed: %v\n", err)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == 200 {
+		fmt.Printf("[INFO] IP reported successfully: %s\n", *argName)
+	}
+}
+
+func startIPReporter() {
+	for {
+		reportIP()
+		time.Sleep(30 * time.Minute)
+	}
 }
 
 func executePost(data []byte) bool {
