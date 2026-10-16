@@ -14,24 +14,26 @@ import (
 	"regexp"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
+
 	"golang.org/x/sys/unix"
 )
 
 // ===== debug config =====
 var (
-    DEBUG            bool
-    DEBUG_SHOW_FILES bool
-    DEBUG_FILE_LIMIT = 20
+	DEBUG            bool
+	DEBUG_SHOW_FILES bool
+	DEBUG_FILE_LIMIT = 20
 )
 
 // ===== runtime stats =====
 var (
-    watchCount int64
-    lastParsed int64
-    lastDropped int64
+	watchCount  int64
+	lastParsed  int64
+	lastDropped int64
 )
 
 func debugLog(format string, a ...interface{}) {
@@ -55,7 +57,7 @@ var (
 	argDir        = flag.String("dir", "/store", "monitor directory(default: /store)")
 	argName       = flag.String("name", getHostname(), "server name (default: hostname)")
 	argProjectKey = flag.String("project_key", "log_system", "Target project database: log_system (BFT) or ict_log_system (ICT)")
-    argDebug      = flag.Bool("debug", false, "enable debug log (default: false)")
+	argDebug      = flag.Bool("debug", false, "enable debug log (default: false)")
 )
 
 func getHostname() string {
@@ -70,7 +72,7 @@ func getHostname() string {
 
 const (
 	TargetCUrl    = "http://10.94.99.153/svc/upload_batch"
-	ReportIPUrl = "http://10.94.99.153/svc/report_ip"
+	ReportIPUrl   = "http://10.94.99.153/svc/report_ip"
 	MaxBatchSize  = 1000
 	FlushInterval = 2 * time.Second
 	MaxQueueSize  = 10000
@@ -124,6 +126,37 @@ var totalParsed int64
 var totalDropped int64
 var rootName string
 
+// ===== 新增：防抖去重缓存（5分钟窗口 + 自动清理） =====
+var (
+	cacheMutex   sync.Mutex
+	processedMap = make(map[string]time.Time)
+)
+
+func shouldSkipDuplicateEvent(fullPath string) bool {
+	cacheMutex.Lock()
+	defer cacheMutex.Unlock()
+
+	now := time.Now()
+
+	// 清理超过 10 分钟的旧缓存，防止内存无限膨胀
+	for k, t := range processedMap {
+		if now.Sub(t) > 10*time.Minute {
+			delete(processedMap, k)
+		}
+	}
+
+	key := filepath.ToSlash(fullPath)
+	if lastTime, exists := processedMap[key]; exists {
+		// 5 分钟内的重复触发直接拦截，根治 fanotify 多次推送 Bug
+		if now.Sub(lastTime) < 5*time.Minute {
+			return true
+		}
+	}
+
+	processedMap[key] = now
+	return false
+}
+
 // 防护 HTTP 客户端物理锁死连接上限
 var client = &http.Client{
 	Timeout: 5 * time.Second,
@@ -135,12 +168,12 @@ var client = &http.Client{
 	},
 }
 
-//var rePNStandard = regexp.MustCompile(`^[123][A-Z0-9]{10}$`)
 var reStemSplit = regexp.MustCompile(`[_.-]`)
 
 // 用于降级解析首行时间的全局正则（适配 2026-06-01 19:35:00 或 2026/06/01 19:35:00）
 var reLogTimeExtract = regexp.MustCompile(`\d{4}[-/]\d{2}[-/]\d{2}\s+\d{2}:\d{2}:\d{2}`)
 var reFixtureID = regexp.MustCompile(`(?i)FixtureID\s*=\s*([A-Za-z0-9_-]+)`)
+
 // 动态配置存储
 var (
 	globalConfig      Config
@@ -150,30 +183,30 @@ var (
 	blockListMap      = make(map[string]bool)
 )
 
-// ===== 启动初始化（移至 main 解析参数后显式调用） =====
+// ===== 启动初始化 =====
 func isPN(s string) bool {
-    if len(s) != 11 {
-        return false
-    }
+	if len(s) != 11 {
+		return false
+	}
 
-    // 第1位必须是 1/2/3
-    if s[0] < '1' || s[0] > '3' {
-        return false
-    }
+	// 第1位必须是 1/2/3
+	if s[0] < '1' || s[0] > '3' {
+		return false
+	}
 
-    // 后10位必须是大写字母或数字
-    for i := 1; i < 11; i++ {
-        c := s[i]
-        if !(c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
-            return false
-        }
-    }
+	// 后10位必须是大写字母或数字
+	for i := 1; i < 11; i++ {
+		c := s[i]
+		if !(c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
+			return false
+		}
+	}
 
-    return true
+	return true
 }
 
 func initialize() {
-    DEBUG = *argDebug
+	DEBUG = *argDebug
 	DEBUG_SHOW_FILES = *argDebug
 	rootName = filepath.Base(strings.TrimRight(*argDir, "/\\"))
 	loadConfig()
@@ -286,6 +319,14 @@ func handleEvent(fileFd int32) {
 		return
 	}
 
+	// === 去重拦截：5分钟内相同路径直接过滤，防止重复上传 ===
+	if shouldSkipDuplicateEvent(path) {
+		if DEBUG {
+			debugLog("[DUPLICATE SKIP] %s", path)
+		}
+		return
+	}
+
 	debugWatch(path)
 	select {
 	case pathChannel <- path:
@@ -324,7 +365,6 @@ func runWorker(id int) {
 	failCount := 0
 
 	for {
-		// 动态熔断检查
 		select {
 		case path := <-pathChannel:
 			item := parsePath(path)
@@ -337,11 +377,11 @@ func runWorker(id int) {
 			if len(batch) >= MaxBatchSize {
 				if !sendWithRetry(batch) {
 					failCount++
-                    if failCount >= FailureThreshold {
-                        sleep := time.Duration(30+rand.Intn(30)) * time.Second
-                        time.Sleep(sleep)
-                        failCount = 0
-                    }
+					if failCount >= FailureThreshold {
+						sleep := time.Duration(30+rand.Intn(30)) * time.Second
+						time.Sleep(sleep)
+						failCount = 0
+					}
 				} else {
 					failCount = 0
 				}
@@ -352,11 +392,11 @@ func runWorker(id int) {
 			if len(batch) > 0 {
 				if !sendWithRetry(batch) {
 					failCount++
-                    if failCount >= FailureThreshold {
-                        sleep := time.Duration(30+rand.Intn(30)) * time.Second
-                        time.Sleep(sleep)
-                        failCount = 0
-                    }
+					if failCount >= FailureThreshold {
+						sleep := time.Duration(30+rand.Intn(30)) * time.Second
+						time.Sleep(sleep)
+						failCount = 0
+					}
 				} else {
 					failCount = 0
 				}
@@ -365,10 +405,12 @@ func runWorker(id int) {
 		}
 	}
 }
-//FixtureID
+
 func extractFixtureID(path string) string {
 	file, err := os.Open(path)
-	if err != nil {return ""}
+	if err != nil {
+		return ""
+	}
 	defer file.Close()
 	scanner := bufio.NewScanner(file)
 	buf := make([]byte, 0, 256*1024)
@@ -509,19 +551,19 @@ LoopPatterns:
 	}
 
 	// 8. Stage
-    pathStrUpper := strings.ToUpper(standardPath)
-    stage := "BFT"
-    normalizedStr := strings.ReplaceAll(pathStrUpper, "\\", "/")
-    normalizedStr = strings.ReplaceAll(normalizedStr, "_", "/")
+	pathStrUpper := strings.ToUpper(standardPath)
+	stage := "BFT"
+	normalizedStr := strings.ReplaceAll(pathStrUpper, "\\", "/")
+	normalizedStr = strings.ReplaceAll(normalizedStr, "_", "/")
 
-    for _, s := range globalConfig.ValidStages {
-        if strings.Contains(normalizedStr, "/"+s+"/") ||
-            strings.HasPrefix(normalizedStr, s+"/") ||
-            strings.HasSuffix(normalizedStr, "/"+s) {
-            stage = s
-            break
-        }
-    }
+	for _, s := range globalConfig.ValidStages {
+		if strings.Contains(normalizedStr, "/"+s+"/") ||
+			strings.HasPrefix(normalizedStr, s+"/") ||
+			strings.HasSuffix(normalizedStr, "/"+s) {
+			stage = s
+			break
+		}
+	}
 
 	// 9. Status
 	status := "PASS"
@@ -533,7 +575,6 @@ LoopPatterns:
 	}
 	// 10. FixtureID检查
 	fixtureID := extractFixtureID(path)
-	// 前5行找不到FixtureID，认为不是有效测试Log
 	if fixtureID == "" {
 		if DEBUG {
 			debugLog("[SKIP NO FIXTURE] %s", path)
@@ -547,7 +588,7 @@ LoopPatterns:
 		FileName:     fileName,
 		PN:           pn,
 		SN:           sn,
-		FixtureID: 	  fixtureID,
+		FixtureID:    fixtureID,
 		LogTime:      logTime,
 		Status:       status,
 		Stage:        stage,
@@ -665,17 +706,17 @@ func executePost(data []byte) bool {
 
 // ===== 统计 =====
 func printStats() {
-    for {
-        time.Sleep(30 * time.Second)
+	for {
+		time.Sleep(30 * time.Second)
 
-        p := atomic.LoadInt64(&totalParsed)
-        d := atomic.LoadInt64(&totalDropped)
+		p := atomic.LoadInt64(&totalParsed)
+		d := atomic.LoadInt64(&totalDropped)
 
-        if p != lastParsed || d != lastDropped {
-            fmt.Printf("[STAT] queue=%d parsed=%d dropped=%d\n",
-                len(pathChannel), p, d)
-            lastParsed = p
-            lastDropped = d
-        }
-    }
+		if p != lastParsed || d != lastDropped {
+			fmt.Printf("[STAT] queue=%d parsed=%d dropped=%d\n",
+				len(pathChannel), p, d)
+			lastParsed = p
+			lastDropped = d
+		}
+	}
 }

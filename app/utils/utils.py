@@ -16,6 +16,20 @@ class SmartIpMap(dict):
         super().__init__(full_map)
         self.full_map = full_map
 
+    def _get_case_insensitive(self, target_dict, key, default):
+        """内部辅助函数：支持忽略大小写从字典中取值"""
+        if not isinstance(target_dict, dict) or key is None:
+            return default
+        # 1. 先尝试精确匹配
+        if key in target_dict:
+            return target_dict[key]
+        # 2. 如果精确匹配不到，忽略大小写遍历查找
+        lower_key = str(key).lower()
+        for k, v in target_dict.items():
+            if str(k).lower() == lower_key:
+                return v
+        return default
+
     def get(self, key, default=None):
         project_key = (
             request.args.get('project_key') or
@@ -25,8 +39,10 @@ class SmartIpMap(dict):
         ).strip().lower()
 
         if project_key in self.full_map and isinstance(self.full_map[project_key], dict):
-            return self.full_map[project_key].get(key, default)
-        return self.full_map.get(key, default)
+            res = self._get_case_insensitive(self.full_map[project_key], key, None)
+            if res is not None:
+                return res
+        return self._get_case_insensitive(self.full_map, key, default)
 
 def load_ip_map():
     if not os.path.exists(IP_MAP_PATH):

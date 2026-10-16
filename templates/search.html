@@ -37,7 +37,7 @@
                     <option value="">All Years</option>
                 </select>
             </div>
-            <div class="col-md-2">
+            <div class="col-md-1">
                 <label class="form-label small fw-bold">Server</label>
                 <select id="s_machine" class="form-select form-select-sm">
                     <option value="">All Servers</option>
@@ -50,6 +50,11 @@
             <div class="col-md-2">
                 <label class="form-label small fw-bold text-success">SN (Batch Support, One per line)</label>
                 <textarea id="s_sn" class="form-control form-control-sm" rows="1" placeholder="Enter SNs... Press Enter" style="resize: none;"></textarea>
+            </div>
+            <!-- 新增 Fixture ID 输入框 -->
+            <div class="col-md-1">
+                <label class="form-label small fw-bold">Fixture</label>
+                <input type="text" id="s_fixture_id" class="form-control form-control-sm" placeholder="Fixture ID">
             </div>
             <div class="col-md-1">
                 <label class="form-label small fw-bold">Station</label>
@@ -89,6 +94,7 @@
                     <th>Server</th>
                     <th>PN</th>
                     <th>SN</th>
+                    <th>Fixture ID</th>
                     <th>Station</th>
                     <th>Result</th>
                     <th style="width: 90px;">Actions</th>

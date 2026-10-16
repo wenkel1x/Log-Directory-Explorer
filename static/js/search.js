@@ -63,7 +63,7 @@ function initDataTable() {
             currentPage = page;
 
             let cleanSn = $('#s_sn').val()
-                ? $('#s_sn').val().replace(/[\s,，;；\n\r\t]+/g, ',').replace(/^,|,$/g, '')
+                ? $('#s_sn').val().replace(/[\s,，;；\n\r\t]+/g, ',').replace(/^,\vert{},$/g, '')
                 : '';
 
             // 向后端发送标准分页请求
@@ -77,6 +77,7 @@ function initDataTable() {
                 s_pn: $('#s_pn').val(),
                 s_status: $('#s_status').val(),
                 s_stage: $('#s_stage').val(),
+                s_fixture_id: $('#s_fixture_id').val(), // 新增：传递 Fixture ID 参数
                 s_sn: cleanSn
             }, function(res) {
                 // 安全兜底防御检查
@@ -85,19 +86,10 @@ function initDataTable() {
                 // 若后端返回异常导致缺少 draw，用请求时的流水号对齐，阻断死循环刷新
                 let safeDraw = (res && res.draw) ? res.draw : data.draw;
 
-                // if (res && res.mode === "batch" && safeData.length === 0) {
-                //      alert("❌ No records found for all SNs.");
-                // }
-
                 if (res && res.mode === "batch" && res.missing_sns && res.missing_sns.length > 0) {
                     showMissingSnModal(res.missing_sns);
-                    //let preview = res.missing_sns.slice(0, 10).join('\n');
-                    //let msg = "⚠ Some SN(s) not found:\n\n" + preview;
-                    //if (res.missing_sns.length > 10) {
-                    //    msg += `\n\n... (${res.missing_sns.length - 10} more)`;
-                    //}
-                    //alert(msg);
                 }
+                
                 // 回调给 DataTables，它会自动计算并渲染“下一页”和页码按钮
                 callback({
                     draw: safeDraw,
@@ -127,6 +119,7 @@ function initDataTable() {
             { data: 'server' },
             { data: 'pn' },
             { data: 'sn' },
+            { data: 'fixture_id' }, // 新增：对应后端返回的 Fixture ID 字段
             { data: 'stage' },
             {
                 data: 'status',
@@ -214,8 +207,7 @@ function bindSearchEvents() {
         if (!this.checked) {
             $('#check_all').prop('checked', false);
         } else {
-            if ($('.row-checkbox:not(:checked)').length === 0) {
-                $('#check_all').prop('checked', true);
+            if ($('.row-checkbox:not(:checked)').length === 0) {$('#check_all').prop('checked', true);
             }
         }
         updateSelectedCount();
@@ -270,7 +262,7 @@ function bindSearchEvents() {
         });
     });
     
-    //SN缺失弹窗提示
+    // SN缺失弹窗提示
     $(document).off('click', '#copyMissingSn').on('click', '#copyMissingSn', function () {
         const textarea = document.getElementById('missingSnContent');
         textarea.select();
@@ -302,6 +294,7 @@ function openPreview(server, path) {
         $('#previewContent')[0].textContent = formatLogContent(text) || "Error";
     });
 }
+
 // ==========================================
 // 内存日志保存方法（直接挂载到全局 window）
 // ==========================================
