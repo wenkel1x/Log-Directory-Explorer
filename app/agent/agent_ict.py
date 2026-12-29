@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 import signal
 from concurrent.futures import ThreadPoolExecutor, wait  # 引入 wait
+
 class IctLogAgent:
     def __init__(self, args):
         self.root_dir = os.path.abspath(args.dir)
@@ -25,15 +26,16 @@ class IctLogAgent:
         self.report_url = f"{self.api_base}/report_ip"
         current_script_dir = Path(__file__).parent
         self.state_file = current_script_dir / f".state_ict_{self.server_name}.json"
+        
         # ========================================================
         # Regular Expression Rules
         # ========================================================
         self.re_fixture = re.compile(r'^(AA|AB)[A-Z0-9]+$', re.IGNORECASE)
         self.re_pn_standard = re.compile(r'^[123][A-Z0-9]{10}$')
-        #self.re_history_parse = re.compile(r'^([A-Z0-9\-]+)_(PASS|FAIL)_(ICT|OST)_(\d{8,14grid})(?:\.[a-z0-9]+)?$', re.IGNORECASE)
         self.re_history_parse = re.compile(r'^([A-Z0-9\-]+)_(PASS|FAIL)_(ICT|OST)_(\d{8,14})(?:\.[a-z0-9]+)?$', re.IGNORECASE)
         self.re_history_dcl_parse = re.compile(r'^([A-Z0-9\-]+)-(\d{8,14})-(PASS|FAIL)(?:\.[a-z0-9]+)?$', re.IGNORECASE)
         self.re_result_parse = re.compile(r'^([A-Z0-9\-]+)_(\d{8,14})(?:\.[a-z0-9]+)?$', re.IGNORECASE)
+        
         self.batch_size = 1000
         self.running = True
         self.executor = ThreadPoolExecutor(max_workers=2)
@@ -41,15 +43,19 @@ class IctLogAgent:
         signal.signal(signal.SIGINT, self.handle_exit)
         if hasattr(signal, 'SIGTERM'):
             signal.signal(signal.SIGTERM, self.handle_exit)
+
     def handle_exit(self, signum, frame):
         print(f"\n[{datetime.now()}] Exit signal received. Shutting down gracefully...")
         self.running = False
+
     def parse_data(self, entry, fixture_no, pn, f_stat, anchor_type):
         try:
             file_name = entry.name
             if file_name.lower().endswith('.lnk') or file_name.startswith('.'):
                 return None
+
             sn, status, raw_time_str, stage = None, "PASS", None, "test_history"
+
             if anchor_type == "history":
                 match = self.re_history_parse.match(file_name)
                 if match:
@@ -77,6 +83,25 @@ class IctLogAgent:
                 if not match: return None
                 raw_sn, raw_time_str = match.groups()
                 sn = raw_sn.upper()
+            elif anchor_type == "fru":
+                stage = "fru"
+                status = "PASS"
+                # 兼容类似 IZEQMB264004582_261015094955 或 B35A5LEB0010641009G_261015094943.TXT 的格式
+                match_res = self.re_result_parse.match(file_name)
+                if match_res:
+                    raw_sn, raw_time_str = match_res.groups()
+                    sn = raw_sn.upper()
+                else:
+                    clean_name = os.path.splitext(file_name)[0]
+                    if "_" in clean_name:
+                        parts = clean_name.split("_", 1)
+                        sn = parts[0].upper()
+                        candidate_time = parts[1].split("_")[0]
+                        if candidate_time.isdigit() and len(candidate_time) >= 8:
+                            raw_time_str = candidate_time
+                    else:
+                        sn = clean_name.upper()
+
             log_time = None
             if raw_time_str:
                 try:
@@ -88,22 +113,42 @@ class IctLogAgent:
                         log_time = dt.strftime('%Y-%m-%d 00:00:00')
                 except ValueError:
                     pass
+
             if not log_time:
                 mtime_dt = datetime.fromtimestamp(f_stat.st_mtime)
                 log_time = mtime_dt.strftime('%Y-%m-%d %H:%M:%S')
+
+            # 保持原有的 PN 提取逻辑，并兼容 fru 目录
             if not pn:
                 p_parts = Path(entry.path).parts
                 for idx, part in enumerate(p_parts):
-                    if part.lower() in ['test_history', 'testresult'] and idx > 0:
-                        pn = p_parts[idx-1]
-                        break
+                    if part.lower() in ['test_history', 'testresult', 'fru'] and idx > 0:
+                        # 如果是通过 fixture/PN 结构扫描的，PN在索引 idx+2 或通过原逻辑反查
+                        if idx + 2 < len(p_parts):
+                            pn = p_parts[idx+2]
+                            break
+                        else:
+                            pn = p_parts[idx-1]
+                            break
                 if not pn: pn = "UNKNOWN_PN"
+
+            # 自动提取 Fixture ID（若通过 fixture 目录扫描未带入，则从路径中反查）
+            if not fixture_no:
+                p_parts = Path(entry.path).parts
+                for idx, part in enumerate(p_parts):
+                    if part.lower() in ['test_history', 'testresult', 'fru'] and idx + 1 < len(p_parts):
+                        candidate_fix = p_parts[idx+1]
+                        if self.re_fixture.match(candidate_fix):
+                            fixture_no = candidate_fix.upper()
+                            break
+
             rel_p = os.path.relpath(entry.path, self.root_dir).replace('\\', '/')
             return {
                 "server_name": self.server_name,
                 "file_name": file_name,
                 "pn": pn,
                 "sn": sn,
+                "fixture_id": fixture_no,  # 增加 fixture_id 上报
                 "log_time": log_time,
                 "status": status,
                 "stage": stage,
@@ -112,11 +157,13 @@ class IctLogAgent:
             }
         except Exception:
             return None
+
     def start_scan(self, last_ts):
         if not self.running: return
         mode_label = " (Dry-Run Mode: Local Print Only)" if self.dry_run else ""
         print(f"\n[{datetime.now()}] === Starting directory scan{mode_label}: {self.root_dir} ===")
         yield from self._find_anchors_recursive(self.root_dir, last_ts)
+
     def _find_anchors_recursive(self, current_path, last_ts):
         try:
             with os.scandir(current_path) as it:
@@ -126,13 +173,20 @@ class IctLogAgent:
                         continue
                     if entry.is_dir(follow_symlinks=False):
                         dirname_lower = entry.name.lower()
-                        if dirname_lower in ['testresult', 'test_history']:
-                            anchor_type = "result" if dirname_lower == 'testresult' else "history"
+                        # 增加 fru 并列目录支持
+                        if dirname_lower in ['testresult', 'test_history', 'fru']:
+                            if dirname_lower == 'testresult':
+                                anchor_type = "result"
+                            elif dirname_lower == 'fru':
+                                anchor_type = "fru"
+                            else:
+                                anchor_type = "history"
                             yield from self._collect_logs_direct_under_anchor(entry.path, last_ts, anchor_type)
                             yield from self._scan_fixture_dir(entry.path, last_ts, anchor_type)
                         else:
                             yield from self._find_anchors_recursive(entry.path, last_ts)
         except Exception: pass
+
     def _collect_logs_direct_under_anchor(self, anchor_path, last_ts, anchor_type):
         try:
             with os.scandir(anchor_path) as it:
@@ -142,15 +196,22 @@ class IctLogAgent:
                         file_name = entry.name
                         if file_name.lower().endswith('.lnk') or file_name.startswith('.'):
                             continue
-                        has_valid_ext = any(file_name.lower().endswith(ext) for ext in self.ext_list)
-                        is_raw_log = ('.' not in file_name) and ('_' in file_name or '-' in file_name)
-                        if file_name.lower().endswith('.dcl'):
-                            has_valid_ext = True
-                        if has_valid_ext or is_raw_log:
+                        
+                        if anchor_type == "fru":
+                            has_valid_file = True
+                        else:
+                            has_valid_ext = any(file_name.lower().endswith(ext) for ext in self.ext_list)
+                            is_raw_log = ('.' not in file_name) and ('_' in file_name or '-' in file_name)
+                            if file_name.lower().endswith('.dcl'):
+                                has_valid_ext = True
+                            has_valid_file = (has_valid_ext or is_raw_log)
+
+                        if has_valid_file:
                             f_stat = entry.stat()
                             if f_stat.st_mtime > last_ts:
                                 yield entry, None, None, f_stat, anchor_type
         except Exception: pass
+
     def _scan_fixture_dir(self, anchor_path, last_ts, anchor_type):
         try:
             with os.scandir(anchor_path) as it:
@@ -160,6 +221,7 @@ class IctLogAgent:
                         if self.re_fixture.match(entry.name):
                             yield from self._scan_pn_dir(entry.path, entry.name.upper(), last_ts, anchor_type)
         except Exception: pass
+
     def _scan_pn_dir(self, fixture_path, fixture_no, last_ts, anchor_type):
         try:
             with os.scandir(fixture_path) as it:
@@ -170,6 +232,7 @@ class IctLogAgent:
                         if self.re_pn_standard.match(pn_upper):
                             yield from self._collect_logs(entry.path, fixture_no, pn_upper, last_ts, anchor_type)
         except Exception: pass
+
     def _collect_logs(self, pn_path, fixture_no, pn, last_ts, anchor_type):
         try:
             with os.scandir(pn_path) as it:
@@ -179,15 +242,22 @@ class IctLogAgent:
                         file_name = entry.name
                         if file_name.lower().endswith('.lnk') or file_name.startswith('.'):
                             continue
-                        has_valid_ext = any(file_name.lower().endswith(ext) for ext in self.ext_list)
-                        is_raw_log = ('.' not in file_name) and ('_' in file_name or '-' in file_name)
-                        if file_name.lower().endswith('.dcl'):
-                            has_valid_ext = True
-                        if has_valid_ext or is_raw_log:
+                        
+                        if anchor_type == "fru":
+                            has_valid_file = True
+                        else:
+                            has_valid_ext = any(file_name.lower().endswith(ext) for ext in self.ext_list)
+                            is_raw_log = ('.' not in file_name) and ('_' in file_name or '-' in file_name)
+                            if file_name.lower().endswith('.dcl'):
+                                has_valid_ext = True
+                            has_valid_file = (has_valid_ext or is_raw_log)
+
+                        if has_valid_file:
                             f_stat = entry.stat()
                             if f_stat.st_mtime > last_ts:
                                 yield entry, fixture_no, pn, f_stat, anchor_type
         except Exception: pass
+
     def post_data(self, items, scan_id):
         if not items: return True
         if self.dry_run: return True
@@ -202,6 +272,7 @@ class IctLogAgent:
             except:
                 if attempt < max_retries - 1: time.sleep((attempt + 1) * 2)
         return False
+
     def report_self(self):
         if self.dry_run: return
         try:
@@ -209,12 +280,13 @@ class IctLogAgent:
             req = urllib.request.Request(self.report_url, data=json.dumps(payload).encode('utf-8'), headers={'Content-Type': 'application/json'})
             with urllib.request.urlopen(req, timeout=10) as response: pass
         except: pass
+
     def execute_scan(self):
         self.report_self()
         current_scan_id = int(time.time())
         last_ts = 0
         scanned_count = 0
-        if self.state_file.exists():
+        if self.mode == 'incr' and self.state_file.exists():
             try: last_ts = json.loads(self.state_file.read_text(encoding='utf-8')).get("last_ts", 0)
             except: last_ts = 0
         batch = []
@@ -250,7 +322,7 @@ class IctLogAgent:
                 try:
                     if f.result() is not True:
                         upload_all_success = False
-                except Exception:
+                except Exception: 
                     upload_all_success = False
         if upload_all_success and self.running:
             try:
@@ -282,6 +354,7 @@ class IctLogAgent:
             except: pass
         else:
             print(f"[{datetime.now()}] Scan aborted prematurely or encountered transmission errors.")
+
     def run(self):
         if self.mode == 'full':
             self.execute_scan()
@@ -301,6 +374,7 @@ class IctLogAgent:
             finally:
                 self.executor.shutdown(wait=True)
                 print(f"[{datetime.now()}] The incremental loop has been safely terminated.")
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--dir", required=True, help="Root directory to scan")

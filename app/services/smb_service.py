@@ -4,6 +4,7 @@ import io
 import os
 import zipfile
 import logging
+from flask import abort
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,17 @@ def create_zip_buffer(files, project_key):
     return memory_output
 
 def read_text_file(server_name, rel_path, project_key):
-    local_file, _ = get_local_file(server_name, rel_path, project_key)
-    with open(local_file,"r",encoding="utf-8",errors="ignore") as f:
-        return f.read()
+    try:
+        local_file, _ = get_local_file(server_name, rel_path, project_key)
+        if not local_file or not os.path.exists(local_file):
+            print(f"[Warning] Local file not found for {server_name} -> {rel_path}")
+            abort(404, description=f"Log file not found: {rel_path}")
+            
+        with open(local_file, "r", encoding="utf-8", errors="ignore") as f:
+            return f.read()
+            
+    except Exception as e:
+        if hasattr(e, 'code') and e.code == 404:
+            raise e
+        print(f"[Error] Failed to read text file: {e}")
+        abort(404, description=str(e))

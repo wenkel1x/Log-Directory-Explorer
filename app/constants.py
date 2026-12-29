@@ -19,3 +19,14 @@ MAX_CACHE_BYTES = MAX_CACHE_GB * 1024 * 1024 * 1024
 # Year Validation
 MIN_LOG_YEAR = 2015
 MAX_FUTURE_YEAR_OFFSET = 15
+
+#redis
+PROJECT_MAP = {
+    'log_system': 'log_system',
+    'ict_log_system': 'ict_log_system',
+}
+
+MAX_TASK_RETRIES = 3
+PAUSE_TIMEOUT_SECONDS = 30
+PAUSE_LOCK_SECONDS = 3600
+REDIS_BRPOP_TIMEOUT = 5
