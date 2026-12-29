@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -91,6 +93,7 @@ type LogItem struct {
 	FixtureID    string `json:"fixture_id"`
 	LogTime      string `json:"log_time"`
 	Status       string `json:"status"`
+	ErrorCode    string `json:"error_code,omitempty"`
 	Stage        string `json:"stage"`
 	RelativePath string `json:"relative_path"`
 	ShareName    string `json:"share_name"`
@@ -138,7 +141,6 @@ func shouldSkipDuplicateEvent(fullPath string) bool {
 
 	now := time.Now()
 
-	// 清理超过 10 分钟的旧缓存，防止内存无限膨胀
 	for k, t := range processedMap {
 		if now.Sub(t) > 10*time.Minute {
 			delete(processedMap, k)
@@ -147,7 +149,6 @@ func shouldSkipDuplicateEvent(fullPath string) bool {
 
 	key := filepath.ToSlash(fullPath)
 	if lastTime, exists := processedMap[key]; exists {
-		// 5 分钟内的重复触发直接拦截，根治 fanotify 多次推送 Bug
 		if now.Sub(lastTime) < 5*time.Minute {
 			return true
 		}
@@ -173,6 +174,15 @@ var reStemSplit = regexp.MustCompile(`[_.-]`)
 // 用于降级解析首行时间的全局正则（适配 2026-06-01 19:35:00 或 2026/06/01 19:35:00）
 var reLogTimeExtract = regexp.MustCompile(`\d{4}[-/]\d{2}[-/]\d{2}\s+\d{2}:\d{2}:\d{2}`)
 var reFixtureID = regexp.MustCompile(`(?i)FixtureID\s*=\s*([A-Za-z0-9_-]+)`)
+var reFixtureIDCSV = regexp.MustCompile(`"Fixture ID","[^"]*","([A-Za-z0-9_-]+)"`)
+
+// FAIL 日志错误码提取与主干裁剪正则
+var (
+	reLinuxFT      = regexp.MustCompile(`linux_ft=\[([^\]]+)\]`)
+	reDetailsSplit = regexp.MustCompile(`(?i)\bdetails(?:\s+as\s+below)?\s*:.*$`)
+	reKVMeasure    = regexp.MustCompile(`(?i)\b(?:exp|get|expected|actual)\s*[:=]\s*[^,\];]+`)
+	reMultiSpace   = regexp.MustCompile(`\s+`)
+)
 
 // 动态配置存储
 var (
@@ -189,12 +199,10 @@ func isPN(s string) bool {
 		return false
 	}
 
-	// 第1位必须是 1/2/3
 	if s[0] < '1' || s[0] > '3' {
 		return false
 	}
 
-	// 后10位必须是大写字母或数字
 	for i := 1; i < 11; i++ {
 		c := s[i]
 		if !(c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
@@ -231,7 +239,6 @@ func loadConfig() {
 		os.Exit(1)
 	}
 
-	// 预解析模式以获得极致的匹配性能
 	for _, pattern := range globalConfig.Patterns {
 		upperPattern := strings.ToUpper(pattern)
 		parts := strings.Split(upperPattern, "/")
@@ -252,10 +259,7 @@ func loadConfig() {
 // ===== FANOTIFY 主流程 =====
 
 func main() {
-	// 解析命令行参数
 	flag.Parse()
-
-	// 依赖参数的初始化逻辑
 	initialize()
 
 	fd, err := unix.FanotifyInit(unix.FAN_CLASS_NOTIF, unix.O_RDONLY)
@@ -319,7 +323,6 @@ func handleEvent(fileFd int32) {
 		return
 	}
 
-	// === 去重拦截：5分钟内相同路径直接过滤，防止重复上传 ===
 	if shouldSkipDuplicateEvent(path) {
 		if DEBUG {
 			debugLog("[DUPLICATE SKIP] %s", path)
@@ -420,8 +423,66 @@ func extractFixtureID(path string) string {
 		if m := reFixtureID.FindStringSubmatch(line); len(m) > 1 {
 			return m[1]
 		}
+		if m := reFixtureIDCSV.FindStringSubmatch(line); len(m) > 1 {
+			return m[1]
+		}
 	}
 	return ""
+}
+
+func extractErrorCodeIfFail(path string, status string) string {
+	if !strings.EqualFold(strings.TrimSpace(status), "FAIL") {
+		return ""
+	}
+
+	file, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+
+	scanner := bufio.NewScanner(file)
+	buf := make([]byte, 0, 256*1024)
+	scanner.Buffer(buf, 2*1024*1024)
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		m := reLinuxFT.FindStringSubmatch(line)
+		if len(m) < 2 {
+			continue
+		}
+		code := normalizeFailSnippet(m[1])
+		if code != "" {
+			return code
+		}
+	}
+	return ""
+}
+
+func normalizeFailSnippet(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+
+	// 1. 丢掉 Details 及之后内容
+	s = reDetailsSplit.ReplaceAllString(s, "")
+	// 2. 丢掉 EXP=/GET=/exp: 对比尾巴
+	s = reKVMeasure.ReplaceAllString(s, "")
+	// 3. 清理尾部标点与多余空白
+	s = strings.TrimRight(s, " ,;:-")
+	s = reMultiSpace.ReplaceAllString(s, " ")
+	s = strings.TrimSpace(s)
+
+	// 4. 超过 64 字符走 主干 + 8 位哈希兜底，确保落在 varchar(100) 内
+	runes := []rune(s)
+	if len(runes) > 64 {
+		sum := sha256.Sum256([]byte(s))
+		hash8 := strings.ToUpper(hex.EncodeToString(sum[:4]))
+		prefix := strings.TrimRight(string(runes[:54]), " ,;:-_")
+		return prefix + "#" + hash8
+	}
+	return s
 }
 
 // ===== 路径匹配 =====
@@ -573,6 +634,7 @@ LoopPatterns:
 			break
 		}
 	}
+
 	// 10. FixtureID检查
 	fixtureID := extractFixtureID(path)
 	if fixtureID == "" {
@@ -581,6 +643,13 @@ LoopPatterns:
 		}
 		return nil
 	}
+
+	// 11. 仅在 FAIL 时提取归一化/裁剪后的 error_code
+	errorCode := extractErrorCodeIfFail(path, status)
+	if DEBUG && errorCode != "" {
+		debugLog("[ERR CODE] %s -> %s", fileName, errorCode)
+	}
+
 	atomic.AddInt64(&totalParsed, 1)
 
 	return &LogItem{
@@ -591,6 +660,7 @@ LoopPatterns:
 		FixtureID:    fixtureID,
 		LogTime:      logTime,
 		Status:       status,
+		ErrorCode:    errorCode,
 		Stage:        stage,
 		RelativePath: rootName + "/" + cleanSubPath,
 		ShareName:    rootName,
