@@ -24,11 +24,11 @@ def index():
         {
             'name': 'BFT Log Analysis',
             'desc': 'BFT test log analysis module is currently in the environment debugging phase.',
-            'status': 'Pending',
-            'tree_url': None,
+            'status': 'Active',
+            'tree_url': '/analysis?project_key=log_system',
             'search_url': None,
             'icon': 'bi-graph-up-arrow',
-            'color': 'secondary'
+            'color': 'danger'
         }
     ]
     return render_template('index.html', projects=projects, stats=[])

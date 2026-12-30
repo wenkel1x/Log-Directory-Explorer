@@ -1,18 +1,20 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
+
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Dashboard - Log Portal</title>
-    
+
     <link href="{{ url_for('static', filename='css/bootstrap.min.css') }}" rel="stylesheet">
     <link href="{{ url_for('static', filename='css/dataTables.bootstrap5.min.css') }}" rel="stylesheet">
     <link href="{{ url_for('static', filename='css/style.css') }}" rel="stylesheet">
-    <link href="{{ url_for('static', filename='css/bootstrap-icons.min.css') }}" rel="stylesheet" >
-    
+    <link href="{{ url_for('static', filename='css/bootstrap-icons.min.css') }}" rel="stylesheet">
+
     <style>
         /* 1. 基础布局：恢复自然滚动感 */
-        html, body {
+        html,
+        body {
             margin: 0;
             background-color: #f8fafc;
             color: #1e293b;
@@ -41,11 +43,11 @@
             padding: 20px;
             height: 100%;
             transition: all 0.3s ease;
-            box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
             display: flex;
             flex-direction: column;
         }
-        
+
         .project-card:hover {
             transform: translateY(-3px);
             border-color: #3b82f6;
@@ -81,17 +83,19 @@
         }
 
         .activity-section .table-responsive {
-            max-height: 250px; 
+            max-height: 250px;
             overflow-y: auto;
             scrollbar-width: thin;
             scrollbar-color: #dee2e6 transparent;
             position: relative;
-            min-height: 100px; /* 预留加载动画高度 */
+            min-height: 100px;
+            /* 预留加载动画高度 */
         }
 
         .activity-section .table-responsive::-webkit-scrollbar {
             width: 6px;
         }
+
         .activity-section .table-responsive::-webkit-scrollbar-thumb {
             background-color: #dee2e6;
             border-radius: 10px;
@@ -141,98 +145,117 @@
         }
     </style>
 </head>
+
 <body>
 
-<nav class="header-bar shadow-sm">
-    <div class="container d-flex justify-content-between align-items-center">
-        <div class="d-flex align-items-center">
-            <i class="bi bi-intersect me-2 text-primary fs-5"></i>
-            <span class="fw-bold">Dashboard</span>
+    <nav class="header-bar shadow-sm">
+        <div class="container d-flex justify-content-between align-items-center">
+            <div class="d-flex align-items-center">
+                <i class="bi bi-intersect me-2 text-primary fs-5"></i>
+                <span class="fw-bold">Dashboard</span>
+            </div>
         </div>
-    </div>
-</nav>
+    </nav>
 
-<div class="main-container">
-    <div class="projects-grid">
-        <div class="row g-3">
-            {% for p in projects %}
-            <div class="col-md-6 col-lg-4">
-                <div class="project-card">
-                    <div class="d-flex align-items-center mb-3">
-                        <div class="icon-box bg-{{ p.color if p.color else 'primary' }} bg-opacity-10 text-{{ p.color if p.color else 'primary' }}">
-                            <i class="bi {{ p.icon if p.icon else 'bi-folder' }}"></i>
-                        </div>
-                        <div class="flex-grow-1">
-                            <div class="d-flex justify-content-between align-items-center">
-                                <h5 class="card-title">{{ p.name }}</h5>
-                                <span class="small text-{{ 'success' if p.status == 'Active' else 'muted' }} fw-bold">
-                                    {{ p.status }}
-                                </span>
+    <div class="main-container">
+        <div class="projects-grid">
+            <div class="row g-3">
+                {% for p in projects %}
+                <div class="col-md-6 col-lg-4">
+                    <div class="project-card">
+                        <div class="d-flex align-items-center mb-3">
+                            <div
+                                class="icon-box bg-{{ p.color if p.color else 'primary' }} bg-opacity-10 text-{{ p.color if p.color else 'primary' }}">
+                                <i class="bi {{ p.icon if p.icon else 'bi-folder' }}"></i>
+                            </div>
+                            <div class="flex-grow-1">
+                                <div class="d-flex justify-content-between align-items-center">
+                                    <h5 class="card-title">{{ p.name }}</h5>
+                                    <span
+                                        class="small text-{{ 'success' if p.status == 'Active' else 'muted' }} fw-bold">
+                                        {{ p.status }}
+                                    </span>
+                                </div>
                             </div>
                         </div>
-                    </div>
-                    
-                    <p class="text-muted small mb-3" style="min-height: 40px;">{{ p.desc }}</p>
-                    
-                    <div class="row g-2">
-                        {% if p.status == 'Active' %}
-                        <div class="col-6">
-                            <a href="{{ p.tree_url or '#' }}" class="btn btn-primary btn-sm-custom w-100">Log Explorer</a>
+
+                        <p class="text-muted small mb-3" style="min-height: 40px;">{{ p.desc }}</p>
+
+                        <div class="row g-2">
+                            {% if p.status == 'Active' %}
+                            {% if 'Audit' in p.name %}
+                            <div class="col-12">
+                                <a href="{{ p.tree_url or '#' }}" class="btn btn-danger btn-sm-custom w-100">
+                                    <i class="bi bi-graph-up-arrow me-1"></i> Open Symptom Audit
+                                </a>
+                            </div>
+                            {% else %}
+                            <div class="{{ 'col-6' if p.search_url else 'col-12' }}">
+                                <a href="{{ p.tree_url or '#' }}" class="btn btn-primary btn-sm-custom w-100">Log
+                                    Explorer</a>
+                            </div>
+                            {% if p.search_url %}
+                            <div class="col-6">
+                                <a href="{{ p.search_url }}" class="btn btn-outline-primary btn-sm-custom w-100">Advance
+                                    Search</a>
+                            </div>
+                            {% endif %}
+                            {% endif %}
+                            {% else %}
+                            <div class="col-12">
+                                <button class="btn btn-light btn-sm-custom w-100 text-muted" disabled>Under
+                                    Development</button>
+                            </div>
+                            {% endif %}
                         </div>
-                        <div class="col-6">
-                            <a href="{{ p.search_url or '#' }}" class="btn btn-outline-primary btn-sm-custom w-100">Advance Search</a>
-                        </div>
-                        {% else %}
-                        <div class="col-12">
-                            <button class="btn btn-light btn-sm-custom w-100 text-muted" disabled>Under Development</button>
-                        </div>
-                        {% endif %}
                     </div>
                 </div>
+                {% endfor %}
             </div>
-            {% endfor %}
-        </div>
-    </div>
-
-    <div class="activity-section">
-        <div class="p-3 border-bottom d-flex justify-content-between align-items-center bg-light bg-opacity-50">
-            <span class="fw-bold small text-dark"><i class="bi bi-activity me-1 text-primary"></i>Recent Ingestion</span>
-            <span class="text-muted" style="font-size: 0.7rem;">Live refresh enabled</span>
         </div>
 
-        <div class="table-responsive">
-            <div id="table-loader" class="loading-overlay">
-                <div class="spinner-border spinner-border-sm me-2" role="status"></div>
-                <span class="small fw-semibold">Loading Ingestion Data...</span>
+        <div class="activity-section">
+            <div class="p-3 border-bottom d-flex justify-content-between align-items-center bg-light bg-opacity-50">
+                <span class="fw-bold small text-dark"><i class="bi bi-activity me-1 text-primary"></i>Recent
+                    Ingestion</span>
+                <span class="text-muted" style="font-size: 0.7rem;">Live refresh enabled</span>
             </div>
 
-            <table class="table table-hover align-middle d-none" id="stats-table">
-                <thead class="table-light">
-                    <tr style="font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.5px;">
-                        <th class="ps-4">Node</th>
-                        <th class="text-center">Station</th>
-                        <th class="text-center">Logs (Yesterday)</th>
-                        <th class="text-center">Logs (Today)</th>
-                        <th class="text-center">Status</th>
-                        <th class="text-end pe-4">Last Update</th>
-                    </tr>
-                </thead>
-                <tbody style="font-size: 0.8rem;" id="stats-table-body">
+            <div class="table-responsive">
+                <div id="table-loader" class="loading-overlay">
+                    <div class="spinner-border spinner-border-sm me-2" role="status"></div>
+                    <span class="small fw-semibold">Loading Ingestion Data...</span>
+                </div>
+
+                <table class="table table-hover align-middle d-none" id="stats-table">
+                    <thead class="table-light">
+                        <tr style="font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.5px;">
+                            <th class="ps-4">Node</th>
+                            <th class="text-center">Station</th>
+                            <th class="text-center">Logs (Yesterday)</th>
+                            <th class="text-center">Logs (Today)</th>
+                            <th class="text-center">Status</th>
+                            <th class="text-end pe-4">Last Update</th>
+                        </tr>
+                    </thead>
+                    <tbody style="font-size: 0.8rem;" id="stats-table-body">
                     </tbody>
-            </table>
+                </table>
+            </div>
         </div>
     </div>
-</div>
 
-<footer class="footer">
-    <div class="container text-center small text-secondary">
-        &copy; 2026 Log Analysis Portal System Version 0.5 |
-        Technical Support: <a href="mailto:Wenkex.Li@quantacn.com" class="text-decoration-none fw-bold">Wenkex.Li@quantacn.com</a>
-    </div>
-</footer>
+    <footer class="footer">
+        <div class="container text-center small text-secondary">
+            &copy; 2026 Log Analysis Portal System Version 0.5 |
+            Technical Support: <a href="mailto:Wenkex.Li@quantacn.com"
+                class="text-decoration-none fw-bold">Wenkex.Li@quantacn.com</a>
+        </div>
+    </footer>
 
-<script src="{{ url_for('static', filename='js/jquery-3.7.0.min.js') }}"></script>
-<script src="{{ url_for('static', filename='js/dashboard.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/jquery-3.7.0.min.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/dashboard.js') }}"></script>
 
 </body>
+
 </html>
